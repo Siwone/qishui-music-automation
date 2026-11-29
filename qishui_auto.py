@@ -45,6 +45,9 @@ SKIP_TARGETS = ["跳过广告", "跳过", "关闭广告"]
 ENABLE_SKIP = True          # 提前点“跳过”有可能拿不到奖励，视情况关掉
 AD_FAST_MODE = True         # 广告极速：优先识别跳过，播放期间只扫必要区域
 AD_FAST_FALLBACK_EVERY = 4  # 极速模式下每几轮补扫一次底部/免费听区域，防止卡住
+CLOSE_SYMBOLS = ("×", "✕", "✖")
+PREMIUM_HINTS = ("续费会员", "续费专享", "会员享专属特权", "连续包月",
+                 "连续包年", "到期自动续费", "开通会员")
 
 USE_UIAUTOMATOR = False     # True / False / "auto"。默认关：它看不到弹窗等覆盖层，会抢占 OCR
 OCR_SCORE = 0.5             # OCR 置信度下限
@@ -1508,6 +1511,163 @@ def try_cancel_live_enter(nodes, source):
     return False
 
 
+def _is_close_label(label):
+    """判断一个 OCR 文本是不是关闭按钮，而不是普通带 × 的说明文字。"""
+    text = str(label or "").strip()
+    compact = text.replace(" ", "").replace("\u3000", "")
+    if not compact:
+        return False
+    if compact in ("×", "✕", "✖", "X", "x", "关闭", "关闭广告"):
+        return True
+    if compact.endswith(CLOSE_SYMBOLS):
+        return True
+    if "可领取奖励" in compact and any(sym in compact for sym in CLOSE_SYMBOLS):
+        return True
+    return False
+
+
+def _click_close_node(node, source, screen=None, target="关闭弹层"):
+    """点 OCR 节点里的关闭符号；合并文本时点包围盒右侧，避免点到文字中心。"""
+    if not node:
+        return False
+    label, cx, cy, x1, y1, x2, y2 = node[:7]
+    if any(sym in label for sym in CLOSE_SYMBOLS) or str(label).strip() in ("X", "x"):
+        gap = max(4, int((x2 - x1) * 0.07))
+        tx = max(x1 + 2, x2 - gap)
+        ty = cy
+    else:
+        tx, ty = cx, cy
+    do_click(tx, ty, target, label, source, screen)
+    return True
+
+
+def _find_close_icon(screen, box):
+    """在相对区域内放大 OCR，找单独的 ×/X，返回原图坐标。"""
+    if screen is None:
+        return None
+    h, w = screen.shape[:2]
+    x1 = max(0, min(w - 1, int(box[0])))
+    y1 = max(0, min(h - 1, int(box[1])))
+    x2 = max(x1 + 1, min(w, int(box[2])))
+    y2 = max(y1 + 1, min(h, int(box[3])))
+    crop = screen[y1:y2, x1:x2]
+    if crop.size == 0:
+        return None
+    import cv2
+    scale = 4.0
+    zoom = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    for node in ocr_nodes(zoom):
+        if not _is_close_label(node[0]):
+            continue
+        label, cx, cy, bx1, by1, bx2, by2 = node[:7]
+        return (str(label), int(round(x1 + cx / scale)), int(round(y1 + cy / scale)),
+                int(round(x1 + bx1 / scale)), int(round(y1 + by1 / scale)),
+                int(round(x1 + bx2 / scale)), int(round(y1 + by2 / scale)))
+    return None
+
+
+def _find_close_circle(screen, box, anchor=None):
+    """按圆形按钮形状找 X；位置和半径都相对当前屏幕与文字锚点计算。"""
+    if screen is None:
+        return None
+    import cv2
+    h, w = screen.shape[:2]
+    x1 = max(0, min(w - 1, int(box[0])))
+    y1 = max(0, min(h - 1, int(box[1])))
+    x2 = max(x1 + 1, min(w, int(box[2])))
+    y2 = max(y1 + 1, min(h, int(box[3])))
+    crop = screen[y1:y2, x1:x2]
+    if crop.size == 0:
+        return None
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    gray = cv2.medianBlur(gray, 5)
+    min_dim = min(w, h)
+    min_r = max(8, int(min_dim * 0.012))
+    max_r = max(min_r + 4, int(min_dim * 0.06))
+    circles = cv2.HoughCircles(
+        gray, cv2.HOUGH_GRADIENT, dp=1.2,
+        minDist=max(20, int(min_dim * 0.035)),
+        param1=80, param2=30, minRadius=min_r, maxRadius=max_r,
+    )
+    if circles is None:
+        return None
+    expected_r = min_dim * 0.028
+    acx = anchor[1] if anchor else w * 0.5
+    acy = anchor[2] if anchor else h * 0.5
+    best = None
+    best_score = None
+    for item in circles[0]:
+        cx, cy, radius = float(item[0]), float(item[1]), float(item[2])
+        absx, absy = x1 + cx, y1 + cy
+        if anchor and (absx <= acx or absy > acy + h * 0.08):
+            continue
+        score = abs(radius - expected_r) + abs(absy - acy) * 0.03
+        if best_score is not None and score >= best_score:
+            continue
+        best_score = score
+        best = (int(round(absx)), int(round(absy)), int(round(radius)))
+    if not best:
+        return None
+    return ("○", best[0], best[1],
+            best[0] - best[2], best[1] - best[2],
+            best[0] + best[2], best[1] + best[2])
+
+
+def try_close_premium_popup(screen, nodes, source="ocr"):
+    """关闭续费会员/开通会员弹层：先找到一个动态锚点，再在锚点右上方找 X。"""
+    if screen is None or not nodes:
+        return False
+    premium = [n for n in nodes if any(hint in n[0] for hint in PREMIUM_HINTS)]
+    if not premium:
+        return False
+    h, w = screen.shape[:2]
+    anchor = min(premium, key=lambda n: n[4])
+    search_box = (max(int(w * 0.58), anchor[5] + int(w * 0.02)),
+                  max(0, anchor[4] - int(h * 0.08)),
+                  w, min(h, anchor[6] + int(h * 0.08)))
+    icon = _find_close_circle(screen, search_box, anchor)
+    y1 = max(0, anchor[4] - int(h * 0.06))
+    boxes = [
+        (max(int(w * 0.58), anchor[5] + int(w * 0.03)), y1,
+         w, min(h, anchor[6] + int(h * 0.045))),
+        (max(int(w * 0.58), anchor[5] + int(w * 0.055)), y1,
+         w, min(h, anchor[6] + int(h * 0.04))),
+        (max(int(w * 0.58), anchor[5] + int(w * 0.03)), y1,
+         w, min(h, anchor[6] + int(h * 0.055))),
+    ]
+    if not icon:
+        for box in boxes:
+            icon = _find_close_icon(screen, box)
+            if icon:
+                break
+    if not icon:
+        top = min(n[4] for n in premium)
+        icon = _find_close_icon(screen, (int(w * 0.58), max(0, top - int(h * 0.18)),
+                                         w, min(h, top + int(h * 0.06))))
+    if not icon:
+        return False
+    label, cx, cy, x1, y1, x2, y2 = icon
+    do_click(cx, cy, "续费会员关闭", label, source, screen)
+    return True
+
+
+def try_close_capsule(screen, nodes, source="ocr"):
+    """关闭顶部「15秒后可领取奖励 × / 领取成功 ×」这类胶囊。"""
+    for node in nodes or []:
+        if not _is_close_label(node[0]):
+            continue
+        return _click_close_node(node, source, screen, "广告浮层关闭")
+    if screen is None:
+        return False
+    h, w = screen.shape[:2]
+    icon = _find_close_icon(screen, (int(w * 0.55), 0, int(w * 0.995), int(h * 0.2)))
+    if not icon:
+        return False
+    label, cx, cy, x1, y1, x2, y2 = icon
+    do_click(cx, cy, "广告浮层关闭", label, source, screen)
+    return True
+
+
 def match_and_click(nodes, source, screen=None, targets=None):
     """在节点里找目标并点击。命中返回目标字符串，否则 None"""
     if not nodes:
@@ -1570,21 +1730,30 @@ def fast_scan_and_click(screen, source="ocr", idle=0):
     # 广告播放期间不扫描免费听/底部区域，每轮 OCR 从 5 次降到 2 次。
     top_nodes = _ocr_region(screen, FAST_TOP_ROI)
     reward_nodes = _ocr_region(screen, FAST_REWARD_ROI)
+    visible_nodes = _merge_ocr_nodes(top_nodes, reward_nodes)
+
+    # 续费会员弹层会挡住整个首页/广告流程，必须先按画面里的 X 关掉。
+    if try_close_premium_popup(screen, visible_nodes, source):
+        return "续费会员关闭", visible_nodes
 
     # 奖励弹窗的「领取奖励」优先级高于广告结束页右上角的「领取成功 ×」。
     # 后者只是一条关闭胶囊，先点它会反复关掉顶部提示，中央弹窗永远不动。
     hit = match_and_click(reward_nodes, source, screen, targets=REWARD_TARGETS)
     if hit:
-        return hit, _merge_ocr_nodes(top_nodes, reward_nodes)
+        return hit, visible_nodes
+
+    # 顶部「xx秒后可领取奖励 ×」不是目标按钮，优先把浮层关掉再继续。
+    if try_close_capsule(screen, top_nodes, source):
+        return "广告浮层关闭", visible_nodes
 
     hit = match_and_click(top_nodes, source, screen, targets=CLOSE_TARGETS)
     if hit:
-        return hit, _merge_ocr_nodes(top_nodes, reward_nodes)
+        return hit, visible_nodes
 
     if ENABLE_SKIP:
         hit = match_and_click(top_nodes, source, screen, targets=SKIP_TARGETS)
         if hit:
-            return hit, _merge_ocr_nodes(top_nodes, reward_nodes)
+            return hit, visible_nodes
 
     # 极速模式下按间隔补扫边缘按钮；非极速模式保持原来的完整扫描。
     scan_edges = (not AD_FAST_MODE) or (
@@ -1652,10 +1821,42 @@ def _save_audio_state():
 _load_audio_state()
 
 
+def ios_press_button(name, times=1):
+    """通过 CoreDevice HID 发送 iPhone 硬件键（音量键等）。"""
+    if PLATFORM != "ios":
+        return False
+    try:
+        core = _ios_core_backend()
+        if not core.is_ready:
+            ok, _err, _code = ios_prepare()
+            if not ok:
+                return False
+        return bool(core.press_button(name, times))
+    except Exception:
+        return False
+
+
+def volume_step(direction):
+    """控制台音量按钮：iOS 发硬件音量键，Android 直接改媒体音量索引。"""
+    if PLATFORM == "ios":
+        return ios_press_button("volume-up" if int(direction) > 0 else "volume-down")
+    cur = get_music_volume()
+    if cur is None:
+        return False
+    return set_music_volume(max(0, min(15, cur + (1 if int(direction) > 0 else -1))))
+
+
+def mute_device():
+    """立即把手机媒体音量降到 0。"""
+    if PLATFORM == "ios":
+        return ios_press_button("volume-down", 16)
+    return set_music_volume(0)
+
+
 def toggle_mute():
     # KEYCODE_VOLUME_MUTE：切换系统的静音开关（不是把索引设成 0）
     if PLATFORM == "ios":
-        return False
+        return ios_press_button("mute")
     adb(["shell", "input", "keyevent", "164"])
     return True
 
@@ -1677,7 +1878,12 @@ def mute_on_start():
     if not MUTE_ON_START:
         return
     if PLATFORM == "ios":
-        print("ℹ️  iOS 暂不支持自动静音，请手动把手机音量调低")
+        if mute_device():
+            muted = True
+            saved_volume = None
+            print("🔇 iPhone 已静音（音量降到 0；停止后保持静音，可用控制台「音量 +」调回）")
+        else:
+            print("⚠️  iPhone 静音未生效，请手动把手机音量调低")
         return
     v = get_music_volume()
     if v is None:
@@ -1704,6 +1910,10 @@ def mute_on_start():
 def unmute():
     global muted, saved_volume
     if PLATFORM == "ios":
+        if muted:
+            print("🔇 iPhone 保持静音（需要时用控制台「音量 +」调回）")
+        muted = False
+        saved_volume = None
         return
     cur = get_music_volume()
     target = saved_volume if (saved_volume or 0) > 0 else last_nonzero_volume

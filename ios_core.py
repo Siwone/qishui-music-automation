@@ -26,6 +26,17 @@ import time
 from typing import Any, Optional
 
 
+# CoreDevice HID consumer-page buttons used by the console.
+_NAMED_BUTTONS = {
+    "home": (0x0C, 0x40, 0.05),
+    "lock": (0x0C, 0x30, 0.05),
+    "volume-up": (0x0C, 0xE9, 0.05),
+    "volume-down": (0x0C, 0xEA, 0.05),
+    "mute": (0x0C, 0xE2, 0.05),
+    "siri": (0x0C, 0xCF, 1.0),
+}
+
+
 class IOSCoreError(RuntimeError):
     """An actionable iPhone backend error."""
 
@@ -105,6 +116,7 @@ class _IOSCore:
         self._app_svc = None
         self._touch_cm = None
         self._hid_svc = None
+        self._indigo = None
         self._touch_service_id = 257
 
         self._udid = ""
@@ -402,6 +414,7 @@ class _IOSCore:
 
     def _reset_async(self) -> None:
         stack = self._stack
+        indigo = self._indigo
         self._stack = None
         self._tunnel = None
         self._rsd = None
@@ -410,10 +423,14 @@ class _IOSCore:
         self._app_svc = None
         self._touch_cm = None
         self._hid_svc = None
+        self._indigo = None
         self._ready = False
         self._apps = {}
         self._apps_ts = 0.0
         self._screen_size = (0, 0)
+        if indigo is not None:
+            with contextlib.suppress(Exception):
+                asyncio.create_task(indigo.close())
         if stack is not None:
             with contextlib.suppress(Exception):
                 asyncio.create_task(stack.aclose())
@@ -426,6 +443,7 @@ class _IOSCore:
 
     async def _reset_and_wait(self) -> None:
         stack = self._stack
+        indigo = self._indigo
         self._stack = None
         self._tunnel = None
         self._rsd = None
@@ -434,10 +452,14 @@ class _IOSCore:
         self._app_svc = None
         self._touch_cm = None
         self._hid_svc = None
+        self._indigo = None
         self._ready = False
         self._apps = {}
         self._apps_ts = 0.0
         self._screen_size = (0, 0)
+        if indigo is not None:
+            with contextlib.suppress(Exception):
+                await indigo.close()
         if stack is not None:
             with contextlib.suppress(Exception):
                 await stack.aclose()
@@ -528,6 +550,50 @@ class _IOSCore:
             self._call(
                 self._locked(self._swipe_async(x1, y1, x2, y2, duration_ms)),
                 timeout=15.0,
+            )
+            return True
+        except Exception as exc:
+            self._last_error = str(exc)
+            return False
+
+    async def _press_button_async(self, name: str, times: int = 1) -> None:
+        from pymobiledevice3.remote.core_device.hid_service import (
+            HID_BUTTON_STATE_DOWN,
+            HID_BUTTON_STATE_UP,
+            IndigoHIDService,
+        )
+
+        if self._rsd is None:
+            raise IOSCoreError("iPhone 控制通道尚未连接", "not_ready")
+        usage_page, usage_code, hold = _NAMED_BUTTONS[name]
+        if self._indigo is None:
+            service = IndigoHIDService(self._rsd)
+            await service.connect()
+            self._indigo = service
+        count = max(1, min(32, int(times)))
+        try:
+            for _ in range(count):
+                await self._indigo.send_button(usage_page, usage_code, HID_BUTTON_STATE_DOWN)
+                await asyncio.sleep(hold)
+                await self._indigo.send_button(usage_page, usage_code, HID_BUTTON_STATE_UP)
+                await asyncio.sleep(0.025)
+        except Exception:
+            service = self._indigo
+            self._indigo = None
+            if service is not None:
+                with contextlib.suppress(Exception):
+                    await service.close()
+            raise
+
+    def press_button(self, name: str, times: int = 1) -> bool:
+        """Press a CoreDevice hardware button (volume-up/down, mute, home...)."""
+        name = str(name or "").strip().lower()
+        if name not in _NAMED_BUTTONS:
+            return False
+        try:
+            self._call(
+                self._locked(self._press_button_async(name, times)),
+                timeout=25.0,
             )
             return True
         except Exception as exc:

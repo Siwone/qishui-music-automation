@@ -78,6 +78,7 @@ class State:
         self.device_ts = 0.0
         self.vip = {"start_days": 0, "per": 3, "cap": 30, "total": 0, "real_days": -1}
         self.real_ts = 0.0
+        self.real_verified = False
         self.wda_prompt = False
 
     def log(self, text, level="info"):
@@ -335,13 +336,13 @@ def vip_estimate():
 
 
 def cap_reached():
-    """手机实测天数已经够上限了就不该再刷（用户设的上限，默认 30 天）"""
+    """只有本次运行在手机首页实测到的天数才允许触发上限停止。"""
     try:
         cap = int(S.vip.get("cap", 30))
         real = int(S.vip.get("real_days", -1))
     except Exception:
         return False
-    return cap > 0 and real >= 0 and real >= cap
+    return bool(S.real_verified) and cap > 0 and real >= 0 and real >= cap
 
 
 def refresh_real_days(force=False):
@@ -354,10 +355,11 @@ def refresh_real_days(force=False):
         n = q.read_free_days(fast=True)
     except Exception:
         n = None
-    apply_real_days(n)
+    verified = "MainActivity" in q.current_focus()
+    apply_real_days(n, verified=verified)
 
 
-def apply_real_days(n):
+def apply_real_days(n, verified=False):
     if n is None:
         return
     try:
@@ -366,6 +368,8 @@ def apply_real_days(n):
         return
     if n < 0:
         return
+    if verified:
+        S.real_verified = True
     if n != int(S.vip.get("real_days", -1)):
         S.vip["real_days"] = n
         save_vip()
@@ -491,7 +495,7 @@ def days_bootstrap_worker():
         except Exception:
             n = None
         if n is not None:
-            apply_real_days(n)
+            apply_real_days(n, verified=("MainActivity" in q.current_focus()))
             return
 
 
@@ -521,6 +525,7 @@ q.do_click = _counting_do_click
 def worker():
     # 读取机型参数（GUI 保存的配置在这里生效）
     q.load_profile()
+    S.real_verified = False
     try:
         if q.PROFILE.get("ocr_width"):
             q.OCR_MAX_WIDTH = int(q.PROFILE["ocr_width"])
@@ -589,7 +594,7 @@ def worker():
             n0 = q.read_free_days(fast=False)
         except Exception:
             n0 = None
-        apply_real_days(n0)
+        apply_real_days(n0, verified=("MainActivity" in q.current_focus()))
     else:
         S.log("启动优化：直接进入广告流程，天数在运行中校验", "dim")
 
@@ -648,7 +653,8 @@ def worker():
                     else:
                         S.log("停在首页，接续下一条广告", "warn")
                         q.enter_next_ad()
-                        apply_real_days(q.LAST_FREE_DAYS)
+                        if q.LAST_FREE_DAYS is not None:
+                            apply_real_days(q.LAST_FREE_DAYS, verified=True)
                 time.sleep(q.POLL_INTERVAL)
                 continue
             feeder_idle = 0
@@ -661,17 +667,6 @@ def worker():
                 S.frame_ts = time.time()
                 try:
                     target, nodes = q.fast_scan_and_click(screen, "ocr", idle=idle)
-                    try:
-                        n_day = q.parse_free_days(nodes)
-                        if n_day is None:
-                            n_day = q.parse_reward_days(nodes)
-                    except Exception:
-                        n_day = None
-                    apply_real_days(n_day)
-                    if cap_reached():
-                        S.log("🎉 免费听已到上限 %d 天，自动停止挂机" % int(S.vip.get("cap", 30)), "ok")
-                        S.stop_flag.set()
-                        break
                     if target:
                         clicked = True
                 except Exception as e:
@@ -1431,6 +1426,10 @@ body.dark .preview-expand{background:rgba(255,255,255,.10);
 .control-card .stat .v{font-size:22px}
 .switchgrid{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:7px}
 .control-card .switchgrid .switch{margin-top:0;gap:6px;font-size:11.5px}
+.volrow{display:flex;align-items:center;gap:6px;margin-top:8px}
+.volrow>span{flex:0 0 auto;font-size:11px;font-weight:600;color:#4a5068}
+body.dark .volrow>span{color:#aeb4c8}
+.volrow .btn{flex:1 1 0;height:29px;padding:0 3px;font-size:11px;border-radius:10px}
 .quickhelp{margin-top:8px;padding-top:8px}
 .quickhelp .steps{margin-top:7px;font-size:10.5px;line-height:1.5}
 .quickhelp .steps li{margin-bottom:6px;padding-left:18px}
@@ -1818,6 +1817,12 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
           <label title="优先识别跳过按钮，减少广告播放期间的无效扫描">广告极速</label>
           <div class="tog"><input type="checkbox" id="fastad"><span></span></div>
         </div>
+      </div>
+      <div class="volrow">
+        <span>手机音量</span>
+        <button class="btn ghost mini" id="volDown" type="button" title="降低手机音量">−</button>
+        <button class="btn ghost mini" id="volMute" type="button" title="把手机媒体音量静音">静音</button>
+        <button class="btn ghost mini" id="volUp" type="button" title="提高手机音量">+</button>
       </div>
       <details class="quickhelp" open>
         <summary>连接步骤与使用说明</summary>
@@ -2240,6 +2245,10 @@ document.getElementById('stopBtn').onclick = async () => {
 document.getElementById('mute').onchange = e => j('/api/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({mute:e.target.checked})});
 document.getElementById('skip').onchange = e => j('/api/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({skip:e.target.checked})});
 document.getElementById('fastad').onchange = e => j('/api/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({fast_ad:e.target.checked})});
+const doVolume = action => j('/api/volume', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({action})}).catch(() => {});
+document.getElementById('volDown').onclick = () => doVolume('down');
+document.getElementById('volMute').onclick = () => doVolume('mute');
+document.getElementById('volUp').onclick = () => doVolume('up');
 
 function pushVip(){
   const body = {
@@ -2980,6 +2989,22 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/stop":
             stop_run()
             return self._send(200, json.dumps({"ok": True}))
+
+        if path == "/api/volume":
+            action = str(data.get("action") or "").strip().lower()
+            if action == "mute":
+                ok = q.mute_device()
+                label = "静音"
+            elif action in ("up", "down"):
+                ok = q.volume_step(1 if action == "up" else -1)
+                label = "音量 +" if action == "up" else "音量 −"
+            else:
+                return self._send(400, json.dumps({"ok": False, "error": "未知操作"},
+                                                  ensure_ascii=False))
+            S.log(("iPhone " if q.PLATFORM == "ios" else "手机 ") + label
+                  + (" 已执行" if ok else " 执行失败"), "dim" if ok else "warn")
+            return self._send(200 if ok else 500,
+                              json.dumps({"ok": bool(ok)}, ensure_ascii=False))
 
         if path == "/api/wda/action":
             action = str(data.get("action") or "").strip().lower()
