@@ -27,7 +27,7 @@ APPLE_SERVICE = "Apple Mobile Device Service"
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 STATE_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "QishuiMusicAutomation"
 FIRST_RUN_MARKER = STATE_DIR / "first_run_v1.json"
-DEFAULT_APP_VERSION = "1.4.1"
+DEFAULT_APP_VERSION = "1.4.2"
 
 DEFAULT_PROFILE = {
     "platform": "android",
@@ -271,7 +271,7 @@ def _first_run_wizard(imports_ok: bool, devices: list[dict[str, str]]) -> None:
         _show_android_setup()
         _show_iphone_setup()
     else:
-        print("已跳过首次向导。以后可双击「连接向导.bat」重新查看。")
+        print("已跳过首次向导。以后可双击「环境自检.bat」重新检查环境。")
     print("=" * 62)
 
 

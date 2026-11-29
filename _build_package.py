@@ -20,10 +20,11 @@ SRC = Path(__file__).resolve().parent
 DIST = SRC / "dist" / "汽水音乐自动化"
 PYTHON = DIST / "python" / "python.exe"
 ADB = DIST / "platform-tools" / "adb.exe"
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
 ZIP = SRC / "dist" / f"qishui-music-automation-v{APP_VERSION}-portable.zip"
 SUPPORT_SRC = SRC / "private" / "support"
 SUPPORT_DIST = DIST / "support"
+PUBLIC_SUPPORT = SRC / "support"
 SUPPORT_SIGNING_KEY = SRC / "private" / "support-signing.key"
 SUPPORT_PUBLIC_KEY_B64 = "flBIRAA+UlJLYdPnvHVeVZZ+EKcWVgS8NBrCrL44NVg="
 GOOGLE_USB_URL = "https://dl.google.com/android/repository/usb_driver_r13-windows.zip"
@@ -51,7 +52,7 @@ README = """汽水音乐自动脚本·便携版使用说明
   2. 双击「一键启动.bat」。
   3. 首次启动会检查系统、Python 运行库、adb 和 iPhone 驱动。
   4. 按向导选择 Android 或 iPhone，查看对应的连接步骤。
-  5. 以后可双击「连接向导.bat」重新打开环境与驱动检查。
+  5. 以后可双击「环境自检.bat」重新检查环境与驱动。
   6. 浏览器会自动打开控制台。
 
 【Android 连接】
@@ -402,11 +403,14 @@ def copy_support() -> None:
         fail(f"私有支持资源验证失败：{exc}")
 
     SUPPORT_DIST.mkdir(parents=True)
+    PUBLIC_SUPPORT.mkdir(parents=True, exist_ok=True)
     files: dict[str, str] = {}
     for path in [key_path, *encrypted]:
         target = SUPPORT_DIST / path.name
         shutil.copy2(path, target)
         files[path.name] = hashlib.sha256(target.read_bytes()).hexdigest()
+        if path != key_path:
+            shutil.copy2(path, PUBLIC_SUPPORT / path.name)
 
     version = int(datetime.now().timestamp())
     signature = private_key.sign(_support_manifest_body(files, version))
@@ -415,10 +419,12 @@ def copy_support() -> None:
         "files": files,
         "signature": base64.b64encode(signature).decode("ascii"),
     }
-    write_text(
-        SUPPORT_DIST / "manifest.json",
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-    )
+    manifest_text = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+    write_text(SUPPORT_DIST / "manifest.json", manifest_text)
+    write_text(PUBLIC_SUPPORT / "manifest.json", manifest_text)
+    public_key_copy = PUBLIC_SUPPORT / ".key"
+    if public_key_copy.exists():
+        public_key_copy.unlink()
     log(f"check  support module signed ({len(files)} files)")
 
 
@@ -472,11 +478,13 @@ def prepare_config_and_docs() -> None:
         json.dump(DEFAULT_PROFILE, f, ensure_ascii=False, indent=2)
         f.write("\n")
     write_text(DIST / "一键启动.bat", BAT_MAIN)
-    write_text(DIST / "双击启动.bat", BAT_MAIN)
     write_text(DIST / "环境自检.bat", BAT_CHECK)
-    write_text(DIST / "使用说明.txt", README, encoding="utf-8-sig")
-    log("make  one-click launchers / docs / default profile")
-    write_text(DIST / "连接向导.bat", SETUP_BAT)
+    write_text(DIST / "说明" / "使用说明.txt", README, encoding="utf-8-sig")
+    for legacy in ("双击启动.bat", "连接向导.bat", "使用说明.txt"):
+        legacy_path = DIST / legacy
+        if legacy_path.exists():
+            legacy_path.unlink()
+    log("make  one-click launcher / environment check / docs / default profile")
 
 
 def package_versions() -> None:

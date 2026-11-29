@@ -52,7 +52,7 @@ MAX_LOG = 400
 VIP_FILE = os.path.join(BASE_DIR, "vip_state.json")
 SUPPORT_DIR = os.path.join(BASE_DIR, "support")
 SUPPORT_MANIFEST = os.path.join(SUPPORT_DIR, "manifest.json")
-SUPPORT_KINDS = {"wechat": "微信", "alipay": "支付宝"}
+SUPPORT_KINDS = {"wechat": "微信", "alipay": "支付宝", "douyin": "抖音"}
 SUPPORT_EXTS = (".png", ".jpg", ".webp")
 SUPPORT_MAX_BYTES = 4 * 1024 * 1024
 SUPPORT_ENC_EXT = ".enc"
@@ -66,6 +66,7 @@ _support_cipher_cache = {"v": None, "mtime": 0.0}
 class State:
     def __init__(self):
         self.lock = threading.Lock()
+        self.preview_lock = threading.RLock()
         self.logs = []
         self.running = False
         self.stop_flag = threading.Event()
@@ -80,6 +81,9 @@ class State:
         self.real_ts = 0.0
         self.real_verified = False
         self.wda_prompt = False
+        self.preview_checking = False
+        self.preview_checked = False
+        self.preview_error = ""
 
     def log(self, text, level="info"):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -457,17 +461,108 @@ def preview_worker():
     """空闲时尽可能连续抓帧（受限于 adb screencap 本身约 1~1.5s/张）"""
     while True:
         try:
-            if not S.running and S.device.get("connected"):
+            if not S.running and not S.preview_checking and S.device.get("connected"):
                 if time.time() - S.frame_ts > 0.15:
-                    img = q.screenshot()
-                    if img is not None:
-                        jpg = encode_frame(img)
-                        if jpg:
-                            S.frame = jpg
-                            S.frame_ts = time.time()
+                    with S.preview_lock:
+                        if not S.running and not S.preview_checking and S.device.get("connected"):
+                            img = q.screenshot()
+                            if img is not None:
+                                jpg = encode_frame(img)
+                                if jpg:
+                                    S.frame = jpg
+                                    S.frame_ts = time.time()
+                                    S.preview_checked = True
+                                    S.preview_error = ""
         except Exception:
             pass
         time.sleep(0.05)
+
+
+def prepare_preview():
+    """只准备并抓取一帧真实画面，不启动自动化任务。"""
+    if S.running:
+        return {"ok": True, "running": True, "message": "任务运行中，画面会实时刷新"}
+    if S.preview_checking:
+        return {"ok": False, "busy": True, "error": "正在准备画面，请稍候"}
+
+    S.preview_checking = True
+    S.preview_error = ""
+    try:
+        if not detect_device(force=True):
+            message = S.device.get("error") or "未检测到手机，请检查 USB 连接后重试"
+            S.preview_error = message
+            S.log(message, "error")
+            return {"ok": False, "error": message}
+
+        if q.PLATFORM == "ios":
+            try:
+                major = int(str(S.device.get("ios") or "").split(".", 1)[0])
+            except Exception:
+                major = 0
+
+            if (0 < major < 27) or S.device.get("needs_wda"):
+                if not q.ios_available():
+                    S.log("正在准备 iPhone 兼容画面通道…", "info")
+                    ok, err = WDA.ensure_running(dict(S.device or {}))
+                    if not ok:
+                        message = err or "WDA 启动失败，请先完成 iOS 兼容配置"
+                        S.wda_prompt = True
+                        S.preview_error = message
+                        S.log(message, "error")
+                        return {"ok": False, "error": message, "needs_wda_setup": True}
+                    q.configure_platform("ios", ios_wda.WDA_URL, q.IOS_BUNDLE_ID)
+                    q.screen_cache = None
+                    q._ios_device_cache.update(v=None, ts=0.0)
+            elif not q.ios_available():
+                S.log("正在准备 iPhone 画面预览（首次可能需要几分钟）…", "info")
+                ok, err, code = q.ios_prepare()
+                if not ok and not q.ios_available():
+                    message = err or "iPhone 画面通道准备失败"
+                    if code == "developer_mode":
+                        message = "请在 iPhone 打开「设置 → 隐私与安全性 → 开发者模式」，开启并重启后重试"
+                    S.preview_error = message
+                    S.log(message, "error")
+                    return {"ok": False, "error": message, "code": code}
+                q.screen_cache = None
+                q._ios_device_cache.update(v=None, ts=0.0)
+                S.log("iPhone 画面通道已就绪", "ok")
+
+        with S.preview_lock:
+            img = q.screenshot()
+            if img is None:
+                detect_device(force=True)
+                time.sleep(0.2)
+                img = q.screenshot()
+            if img is None:
+                message = "未获取到手机画面：请保持手机解锁亮屏，并确认 USB 连接正常"
+                S.preview_error = message
+                S.log(message, "error")
+                return {"ok": False, "error": message}
+            jpg = encode_frame(img)
+            if not jpg:
+                message = "手机画面编码失败，请重新连接后再试"
+                S.preview_error = message
+                S.log(message, "error")
+                return {"ok": False, "error": message}
+            S.frame = jpg
+            S.frame_ts = time.time()
+            S.preview_checked = True
+            height, width = img.shape[:2]
+
+        S.log("画面预览正常，可以继续点「开始」运行任务", "ok")
+        return {
+            "ok": True,
+            "width": int(width),
+            "height": int(height),
+            "platform": q.PLATFORM,
+        }
+    except Exception as e:
+        message = str(e) or "画面预览准备失败"
+        S.preview_error = message
+        S.log(f"画面预览失败：{message}", "error")
+        return {"ok": False, "error": message}
+    finally:
+        S.preview_checking = False
 
 
 def ocr_prewarm_worker():
@@ -953,6 +1048,7 @@ body{
   font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display",
     "PingFang SC","Microsoft YaHei",sans-serif;
   background:var(--ios-bg);color:#1c1c1e;overflow:hidden;
+  -webkit-font-smoothing:subpixel-antialiased;text-rendering:optimizeLegibility;
 }
 body::before,body::after{display:none}
 .bg{position:fixed;inset:0;z-index:0;overflow:hidden;pointer-events:none;
@@ -1125,20 +1221,17 @@ body::before,body::after{display:none}
 .preview-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .preview-head h2{margin:0;font-size:11px;font-weight:700;letter-spacing:.09em;
   text-transform:uppercase;color:var(--ios-gray)}
-.preview-expand{height:28px;padding:0 11px;border:1px solid rgba(0,0,0,.07);
+.preview-check{height:28px;min-width:74px;padding:0 11px;border:1px solid rgba(0,0,0,.07);
   border-radius:999px;background:rgba(255,255,255,.72);color:#3a3a3c;
   font-size:11px;font-weight:600;cursor:pointer}
-.preview-expand:active{transform:scale(.97)}
+.preview-check:active{transform:scale(.97)}
+.preview-check:disabled{opacity:.64;cursor:wait}
+.preview-check.is-ok{background:rgba(52,199,89,.12);border-color:rgba(52,199,89,.22);
+  color:#248a3d}
+.preview-check.is-error{background:rgba(255,59,48,.10);border-color:rgba(255,59,48,.20);
+  color:#d70015}
 .preview-card .preview{flex:1 1 auto;min-height:320px;margin-top:10px}
 .preview-card .hint{margin-top:8px;text-align:center}
-.preview-card.zoomed{position:fixed;inset:14px;z-index:75;padding:18px;
-  background:linear-gradient(145deg,rgba(252,252,254,.98),rgba(235,237,241,.98));
-  border-color:rgba(255,255,255,.92);box-shadow:0 40px 100px rgba(30,41,59,.26)}
-.preview-card.zoomed .preview-head h2{color:#6e6e73}
-.preview-card.zoomed .preview-expand{background:rgba(255,255,255,.76);
-  border-color:rgba(60,60,67,.08);color:#1c1c1e}
-.preview-card.zoomed .preview{min-height:0;margin-top:14px}
-.preview-card.zoomed .hint{color:#6e6e73}
 .badge{background:rgba(0,0,0,.55);border-color:rgba(255,255,255,.16);border-radius:10px}
 .empty{color:#8e8e93}
 .iosguide{display:none;margin-top:2px;padding:10px 12px;border-radius:12px;
@@ -1152,32 +1245,33 @@ body::before,body::after{display:none}
 .qq{color:var(--ios-gray)}
 
 /* ================= 旧版 iPhone WDA ================= */
-.wda-card{display:none;margin-top:9px;padding:11px 12px;border-radius:16px;
+.wda-card{display:none;margin-top:6px;padding:8px 9px;border-radius:12px;
   background:linear-gradient(145deg,rgba(0,122,255,.09),rgba(255,255,255,.42));
   border:1px solid rgba(0,122,255,.14)}
 .wda-card.show{display:block}
-.wda-card-head{display:flex;align-items:center;gap:9px}
-.wda-apple{width:31px;height:31px;flex:0 0 31px;border-radius:10px;display:grid;
+.wda-card-head{display:flex;align-items:center;gap:7px}
+.wda-apple{width:27px;height:27px;flex:0 0 27px;border-radius:8px;display:grid;
   place-items:center;background:linear-gradient(160deg,#4b4b50,#1c1c1e);color:#fff;
   box-shadow:0 5px 12px rgba(20,20,25,.18)}
-.wda-apple svg{width:17px;height:17px}
+.wda-apple svg{width:15px;height:15px}
 .wda-card-title{min-width:0;flex:1;display:flex;flex-direction:column;line-height:1.25}
-.wda-card-title b{font-size:12.5px;color:#1c1c1e}
-.wda-card-title small{margin-top:2px;font-size:10px;color:var(--ios-gray);
+.wda-card-title b{font-size:11.5px;color:#1c1c1e}
+.wda-card-title small{margin-top:1px;font-size:9.2px;color:var(--ios-gray);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.wda-chip{flex:0 0 auto;padding:4px 8px;border-radius:999px;background:rgba(118,118,128,.13);
-  color:#6e6e73;font-size:9.5px;font-weight:700}
+.wda-chip{flex:0 0 auto;padding:3px 7px;border-radius:999px;background:rgba(118,118,128,.13);
+  color:#6e6e73;font-size:8.6px;font-weight:700}
 .wda-chip.ok{background:rgba(52,199,89,.15);color:#248a3d}
 .wda-chip.warn{background:rgba(255,149,0,.15);color:#a56400}
 .wda-chip.err{background:rgba(255,59,48,.13);color:#c0271f}
-.wda-card-copy{margin:8px 0 0;font-size:10.5px;line-height:1.55;color:#5b6484}
-.wda-card-btn{width:100%;margin-top:8px;height:32px;border:0;border-radius:10px;
+.wda-card-copy{margin:5px 0 0;font-size:9.5px;line-height:1.4;color:#5b6484}
+.wda-card-btn{width:100%;margin-top:5px;height:28px;border:0;border-radius:9px;
   background:linear-gradient(180deg,#339dff,#007aff);color:#fff;font:inherit;
-  font-size:11.5px;font-weight:700;cursor:pointer;box-shadow:0 5px 13px rgba(0,122,255,.20)}
+  font-size:10.5px;font-weight:700;cursor:pointer;box-shadow:0 5px 13px rgba(0,122,255,.20)}
 .wda-card-btn:active{transform:scale(.985)}
 .wda-card.coredevice{background:linear-gradient(145deg,rgba(52,199,89,.10),rgba(255,255,255,.44));
   border-color:rgba(52,199,89,.16)}
 .wda-card.coredevice .wda-card-btn{display:none}
+.wda-card.coredevice .wda-card-copy{display:none}
 .wda-sheet{width:min(620px,100%)}
 .wda-hero{display:flex;align-items:flex-start;gap:13px;padding:1px 28px 0 0}
 .wda-hero .wda-apple{width:45px;height:45px;flex-basis:45px;border-radius:14px}
@@ -1275,11 +1369,14 @@ body.dark .wda-log{background:rgba(0,0,0,.22);border-color:rgba(255,255,255,.06)
 .support-continue{width:100%;margin-top:14px}
 .pay-tabs{display:flex;gap:4px;padding:4px;margin:12px 0 12px;
   border-radius:14px;background:rgba(118,118,128,.12)}
-.pay-tab{flex:1;height:34px;border:0;border-radius:11px;background:transparent;
-  color:#3a3a3c;font-size:12.5px;font-weight:600;cursor:pointer;transition:.16s}
+.pay-tab{flex:1;height:42px;border:0;border-radius:11px;background:transparent;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;
+  color:#3a3a3c;font-size:12.5px;font-weight:600;line-height:1.05;cursor:pointer;transition:.16s}
+.pay-tab small{font-size:8.5px;font-weight:500;opacity:.72}
 .pay-tab.active{background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.14);color:#1c1c1e}
 .pay-tab[data-kind="wechat"].active{color:#07a854}
 .pay-tab[data-kind="alipay"].active{color:#1677ff}
+.pay-tab[data-kind="douyin"].active{color:#fe2c55}
 .qr-stage{position:relative;display:grid;place-items:center;min-height:272px;padding:14px;
   border-radius:20px;background:var(--ios-fill);border:1.5px dashed rgba(118,118,128,.30);
   transition:border-color .16s,background .16s}
@@ -1353,13 +1450,17 @@ body.dark .pay-tab.active{background:#3a3a3c;color:#fff}
 body.dark .qr-stage{background:#2c2c2e;border-color:rgba(255,255,255,.14)}
 body.dark .qr-stage.hasimg{background:#fff;border-color:transparent}
 body.dark .qr-empty b{color:#f2f2f7}
-body.dark .preview-expand{background:rgba(255,255,255,.10);
+body.dark .preview-check{background:rgba(255,255,255,.10);
   border-color:rgba(255,255,255,.10);color:#d1d1d6}
+body.dark .preview-check.is-ok{background:rgba(52,199,89,.18);
+  border-color:rgba(52,199,89,.24);color:#7ee2a0}
+body.dark .preview-check.is-error{background:rgba(255,69,58,.16);
+  border-color:rgba(255,69,58,.24);color:#ff8e86}
 
 /* ================= 三栏工作台布局 ================= */
 .wrap{
   max-width:1760px;
-  grid-template-columns:minmax(312px,344px) minmax(0,1fr) minmax(286px,316px);
+  grid-template-columns:minmax(312px,344px) minmax(0,1fr) minmax(320px,350px);
   grid-template-areas:
     "top top top"
     "status status status"
@@ -1521,18 +1622,31 @@ body.dark .sheet::-webkit-scrollbar-thumb:hover{background:rgba(235,235,245,.36)
   background:rgba(255,255,255,.72);color:#6e6e73;text-align:center;font-size:10px;
   border:1px solid rgba(60,60,67,.06);
   backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
-.preview-card.zoomed .preview img{height:calc(100% - 24px);max-width:calc(100% - 26px)}
-
-.config-panel{padding:14px;overflow:visible;overscroll-behavior:contain}
+.config-panel{padding:10px 11px;overflow-y:auto;overscroll-behavior:contain;min-height:0}
 .config-panel::-webkit-scrollbar{width:5px}
 .config-panel::-webkit-scrollbar-thumb{background:rgba(118,118,128,.25);border-radius:99px}
-.config-panel .devmeta{max-height:none;margin:0 0 9px;padding:10px 11px;
-  white-space:pre-line;font-size:10.5px;line-height:1.62;border-radius:13px}
-.config-actions{display:grid;grid-template-columns:1.08fr .92fr;gap:7px;margin:0}
-.config-actions .btn.mini{height:35px;font-size:11.5px}
-.config-panel .cfmsg{min-height:17px;margin-top:5px;font-size:10.5px}
-.config-panel .cfghint{margin-top:2px;font-size:10.5px;line-height:1.55}
-.config-panel .cfg{margin-top:10px;padding-top:10px;border-top:1px solid var(--ios-sep)}
+.config-panel .panel-head{margin-bottom:7px}
+.config-panel .devmeta{max-height:none;margin:0 0 6px;padding:7px 9px;
+  white-space:pre-line;font-size:10px;line-height:1.45;border-radius:10px}
+.config-actions{display:grid;grid-template-columns:1.08fr .92fr;gap:6px;margin:0}
+.config-actions .btn.mini{height:31px;font-size:10.8px;border-radius:10px}
+.config-panel .cfmsg{min-height:0;margin-top:3px;font-size:9.8px;line-height:1.35}
+.config-panel .cfghint{margin-top:0;font-size:9.4px;line-height:1.35}
+.config-panel .cfg{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);
+  gap:6px 7px;margin-top:7px;padding-top:7px;border-top:1px solid var(--ios-sep)}
+.config-panel .cfg-wide{grid-column:1/-1}
+.config-panel .cfgrow{gap:6px;min-width:0;font-size:10.5px}
+.config-panel .cfgrow span{flex:0 0 34px;font-size:9.8px;white-space:nowrap}
+.config-panel .cfgrow input,.config-panel .cfgrow select{height:28px;padding:0 7px;
+  font-size:10.8px;border-radius:9px;min-width:0}
+.config-panel .cfg2{gap:6px}
+.config-panel .quickhelp{margin-top:6px;padding-top:6px}
+.config-panel .quickhelp summary{font-size:11px;font-weight:700;color:#3a3a3c}
+.config-panel .quickhelp .steps{margin-top:5px;font-size:10.3px;line-height:1.48;color:#3f4452}
+.config-panel .quickhelp .steps li{margin-bottom:3px;padding-left:17px}
+.config-panel .quickhelp .steps li::before{width:13px;height:13px;font-size:8.2px}
+.config-panel .quickhelp .note{margin-top:4px;padding:5px 7px;font-size:9.6px;line-height:1.42;
+  color:#5f6470}
 
 body.dark .panel-chip{background:rgba(10,132,255,.18);color:#8ec5ff}
 body.dark .panel-chip.soft{background:#2c2c2e;color:var(--ios-gray)}
@@ -1540,6 +1654,8 @@ body.dark .panel-chip.soft b{color:#f2f2f7}
 body.dark .panel-chip.run{background:rgba(52,199,89,.18);color:#7ee2a0}
 body.dark .quickhelp summary,body.dark .config-details summary,
 body.dark .loghead{color:#d1d1d6}
+body.dark .config-panel .quickhelp .steps{color:#d4d4d9}
+body.dark .config-panel .quickhelp .note{color:#b8b8be}
 body.dark .logcard .logbox{background:rgba(0,0,0,.18);border-color:rgba(255,255,255,.05)}
 body.dark .preview-card .preview{
   background:
@@ -1558,12 +1674,6 @@ body.dark .preview-card .preview img{
     0 30px 58px rgba(0,0,0,.58),0 6px 18px rgba(0,0,0,.42)}
 body.dark .preview-card .hint{background:rgba(0,0,0,.26);color:#a1a1a6;
   border-color:transparent}
-body.dark .preview-card.zoomed{background:linear-gradient(145deg,rgba(26,27,32,.97),rgba(8,9,12,.98));
-  border-color:rgba(255,255,255,.14);box-shadow:0 40px 100px rgba(0,0,0,.65)}
-body.dark .preview-card.zoomed .preview-head h2{color:#d1d1d6}
-body.dark .preview-card.zoomed .preview-expand{background:rgba(255,255,255,.14);
-  border-color:rgba(255,255,255,.16);color:#fff}
-body.dark .preview-card.zoomed .hint{color:#8e8e93}
 
 .donate-card{width:100%;display:flex;flex-direction:column;justify-content:space-between;
   gap:9px;flex:1 1 auto;min-height:132px;padding:13px 14px;
@@ -1583,6 +1693,8 @@ body.dark .preview-card.zoomed .hint{color:#8e8e93}
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .donate-info{display:flex;flex-direction:column;gap:6px;padding-top:9px;
   border-top:1px solid rgba(255,149,0,.14);min-width:0}
+.donate-note{font-size:10.2px;line-height:1.35;color:#8a795f;font-weight:500;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .donate-row{display:flex;align-items:baseline;gap:9px;font-size:10.5px;
   line-height:1.45;min-width:0}
 .donate-row em{flex:0 0 4.7em;font-style:normal;color:#9b8a74}
@@ -1610,6 +1722,7 @@ body.dark .donate-card{
 body.dark .donate-heading b{color:#ffc46b}
 body.dark .donate-heading small{color:#b9a88f}
 body.dark .donate-info{border-top-color:rgba(255,159,10,.15)}
+body.dark .donate-note{color:#b9a88f}
 body.dark .donate-row em{color:#a2937c}
 body.dark .donate-row b{color:#f1e2cc}
 body.dark .donate-support{color:#3a2600;border-color:transparent;
@@ -1700,7 +1813,7 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
 }
 
 @media(max-width:1280px){
-  .wrap{grid-template-columns:minmax(286px,312px) minmax(0,1fr) minmax(270px,292px)}
+  .wrap{grid-template-columns:minmax(286px,312px) minmax(0,1fr) minmax(300px,326px)}
   .vip-card .vipmeta{gap:8px}
   .config-actions{grid-template-columns:1fr 1fr}
 }
@@ -1824,11 +1937,6 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
         <button class="btn ghost mini" id="volMute" type="button" title="把手机媒体音量静音">静音</button>
         <button class="btn ghost mini" id="volUp" type="button" title="提高手机音量">+</button>
       </div>
-      <details class="quickhelp" open>
-        <summary>连接步骤与使用说明</summary>
-        <ol class="steps" id="guideSteps"></ol>
-        <div class="note" id="guideNote"></div>
-      </details>
     </div>
 
     <div class="card glass vip-card">
@@ -1865,7 +1973,9 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
         <span class="donate-heading"><b>支持作者</b><small>支持项目持续更新</small></span>
       </span>
       <span class="donate-info">
-        <span class="donate-row"><em>作者</em><b>guyue1337</b></span>
+        <span class="donate-row"><em>QQ</em><b>2021106570</b></span>
+        <span class="donate-row"><em>抖音号</em><b>Mikasa1337</b></span>
+        <span class="donate-note">欢迎指导交流，感谢支持</span>
       </span>
       <span class="donate-actions">
         <button class="donate-action donate-support" id="supportBtn" type="button"
@@ -1897,14 +2007,14 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
           <span class="preview-live-dot" aria-hidden="true"></span>
           <h2>手机画面</h2>
         </div>
-        <button class="preview-expand" id="previewExpand" type="button">全屏预览</button>
+        <button class="preview-check" id="previewCheck" type="button">提前预览</button>
       </div>
       <div class="preview">
         <span class="badge" id="pbadge">预览</span>
         <div class="empty" id="pempty">等待画面…<br>Android 检查 USB 调试，iPhone 检查 USB 信任</div>
         <img id="pimg" style="display:none" alt="手机画面">
       </div>
-      <div class="hint">手机亮屏 → 打开汽水音乐 → 进入广告页 → 开始运行</div>
+      <div class="hint" id="previewHint">先点「提前预览」检查画面，不会启动任务</div>
     </section>
 
     <section class="logcard">
@@ -1954,17 +2064,22 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
     </div>
 
     <div class="cfg">
-      <div class="cfgrow"><span>机型</span><input id="cfName" placeholder="如 HONOR TFY-AN00"></div>
-      <div class="cfg2">
+      <div class="cfgrow cfg-wide"><span>机型</span><input id="cfName" placeholder="如 HONOR TFY-AN00"></div>
+      <div class="cfg2 cfg-wide">
         <div class="cfgrow"><span>宽</span><input id="cfW" type="number" min="320" max="4000"></div>
         <div class="cfgrow"><span>高</span><input id="cfH" type="number" min="480" max="6000"></div>
       </div>
       <div class="cfgrow"><span>OCR宽</span><input id="cfOcr" type="number" min="360" max="1600"></div>
-      <div class="cfgrow androidrow"><span>序列号</span><input id="cfSn" placeholder="留空=唯一设备"></div>
-      <div class="cfgrow androidrow"><span>ADB</span><input id="cfAdb" placeholder="platform-tools\adb.exe"></div>
-      <div class="cfgrow iosrow"><span>WDA 地址</span><input id="cfWda" placeholder="自动使用 http://127.0.0.1:8100"></div>
       <div class="cfgrow iosrow"><span>Bundle</span><input id="cfBundle" placeholder="com.soda.music"></div>
+      <div class="cfgrow androidrow"><span>序列号</span><input id="cfSn" placeholder="留空=唯一设备"></div>
+      <div class="cfgrow androidrow cfg-wide"><span>ADB</span><input id="cfAdb" placeholder="platform-tools\adb.exe"></div>
+      <div class="cfgrow iosrow cfg-wide"><span>WDA</span><input id="cfWda" placeholder="自动使用 http://127.0.0.1:8100"></div>
     </div>
+    <details class="quickhelp" open>
+      <summary>连接步骤与使用说明</summary>
+      <ol class="steps" id="guideSteps"></ol>
+      <div class="note" id="guideNote"></div>
+    </details>
   </aside>
 </div>
 
@@ -1990,6 +2105,9 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
     <div class="pay-tabs" id="payTabs" role="tablist" aria-label="选择支持方式">
       <button class="pay-tab active" data-kind="wechat" type="button">微信</button>
       <button class="pay-tab" data-kind="alipay" type="button">支付宝</button>
+      <button class="pay-tab" data-kind="douyin" type="button">
+        <span>作者抖音</span><small>感谢关注</small>
+      </button>
     </div>
     <div class="qr-stage" id="qrStage">
       <img class="qr-img" id="qrImg" alt="支持二维码">
@@ -1999,7 +2117,7 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
         感谢使用，支持完全自愿<br>不影响任何功能
       </div>
     </div>
-    <div class="qr-hint" id="qrHint">微信 / 支付宝扫一扫，感谢支持</div>
+    <div class="qr-hint" id="qrHint">微信 / 支付宝 / 抖音扫一扫，感谢支持</div>
     <button class="btn support-continue" id="supportContinue" type="button">继续任务</button>
   </div>
 </div>
@@ -2071,6 +2189,8 @@ let wdaRequestBusy = false;
 let wdaLogSince = 0;
 let wdaLogBusy = false;
 let wdaPromptShown = false;
+let previewState = 'idle';
+let previewFrameOk = false;
 const wdaCard = document.getElementById('wdaCard');
 const wdaModal = document.getElementById('wdaModal');
 const wdaLog = document.getElementById('wdaLog');
@@ -2125,12 +2245,29 @@ async function refresh(){
       ? '点开始后会自动打开 iOS 17–26 兼容向导'
       : '';
     document.getElementById('stopBtn').disabled = !s.running;
-    document.getElementById('pbadge').textContent = s.running ? '实时' : '预览';
-    document.getElementById('pbadge').className = 'badge' + (s.running ? ' live' : '');
+    if(!s.device.connected) previewFrameOk = false;
+    const previewChecking = !!(s.preview && s.preview.checking);
+    const pbadge = document.getElementById('pbadge');
+    if(s.running){
+      pbadge.textContent = '实时';
+      pbadge.className = 'badge live';
+    }else if(previewChecking || previewState === 'busy'){
+      pbadge.textContent = '连接中';
+      pbadge.className = 'badge';
+    }else if(previewFrameOk){
+      pbadge.textContent = '已就绪';
+      pbadge.className = 'badge live';
+    }else if(previewState === 'error'){
+      pbadge.textContent = '需检查';
+      pbadge.className = 'badge';
+    }else{
+      pbadge.textContent = '预览';
+      pbadge.className = 'badge';
+    }
     const runState = document.getElementById('runState');
     runState.textContent = s.running ? '运行中' : (s.device.connected ? '已连接' : '待机');
     runState.className = 'panel-chip' + (s.running ? ' run' : ' soft');
-    document.getElementById('previewCard').classList.toggle('is-live', !!s.running);
+    document.getElementById('previewCard').classList.toggle('is-live', !!s.running || previewFrameOk);
     document.getElementById('mute').checked = s.settings.mute;
     document.getElementById('skip').checked = s.settings.skip;
     document.getElementById('fastad').checked = s.settings.fast_ad;
@@ -2193,25 +2330,62 @@ async function pullLog(){
 }
 
 let frameBusy = false;
-async function pullFrame(){
-  if(frameBusy) return;
-  if(!document.getElementById('devtxt').textContent.includes('×')) return;
+async function pullFrame(force=false){
+  if(frameBusy) return false;
+  if(!force && !document.getElementById('devtxt').textContent.includes('×')) return false;
   frameBusy = true;
   const img = document.getElementById('pimg');
   const probe = new Image();
-  probe.onload = () => { img.src = probe.src; img.style.display='block';
-                         document.getElementById('pempty').style.display='none'; frameBusy=false; };
-  probe.onerror = () => { frameBusy = false; };
-  probe.src = '/api/frame?t=' + Date.now();
+  return await new Promise(resolve => {
+    probe.onload = () => {
+      img.src = probe.src;
+      img.style.display = 'block';
+      document.getElementById('pempty').style.display = 'none';
+      previewFrameOk = true;
+      frameBusy = false;
+      resolve(true);
+    };
+    probe.onerror = () => {
+      previewFrameOk = false;
+      frameBusy = false;
+      resolve(false);
+    };
+    probe.src = '/api/frame?t=' + Date.now();
+  });
 }
 
 const previewCard = document.getElementById('previewCard');
-const previewExpand = document.getElementById('previewExpand');
-function setPreviewZoom(on){
-  previewCard.classList.toggle('zoomed', !!on);
-  previewExpand.textContent = on ? '退出全屏' : '全屏预览';
+const previewCheck = document.getElementById('previewCheck');
+const previewHint = document.getElementById('previewHint');
+function setPreviewState(state, message){
+  previewState = state;
+  previewCheck.disabled = state === 'busy';
+  previewCheck.classList.toggle('is-ok', state === 'ok');
+  previewCheck.classList.toggle('is-error', state === 'error');
+  previewCheck.textContent = state === 'busy' ? '正在准备…'
+    : (state === 'ok' || state === 'error' ? '重新预览' : '提前预览');
+  if(message) previewHint.textContent = message;
 }
-previewExpand.onclick = () => setPreviewZoom(!previewCard.classList.contains('zoomed'));
+previewCheck.onclick = async () => {
+  if(previewState === 'busy') return;
+  setPreviewState('busy', '正在检查手机画面，请保持手机亮屏解锁…');
+  try{
+    const d = await j('/api/preview/check', {method:'POST'});
+    if(d && d.ok){
+      const shown = await pullFrame(true);
+      if(shown) previewFrameOk = true;
+      setPreviewState('ok', d.message || '画面正常，不会启动任务；准备开始的时候再点「开始」');
+    }else{
+      setPreviewState('error', (d && d.error) || '画面预览失败，请检查连接后重试');
+      if(d && d.needs_wda_setup){
+        openWda();
+        startWdaPolling();
+      }
+    }
+  }catch(e){
+    setPreviewState('error', e.message || '画面预览失败，请检查连接后重试');
+  }
+};
 
 document.getElementById('startBtn').onclick = async () => {
   try{
@@ -2278,8 +2452,8 @@ function setPlatformUI(platform){
   const guideSteps = ios ? [
     'USB 连接 iPhone，解锁并信任电脑',
     '开启「设置 → 隐私与安全性 → 开发者模式」',
-    '顶部选 iPhone，点「读取 iPhone」确认型号与系统',
-    'iOS 27+ 直接开始；iOS 17–26 按右侧兼容卡片配置一次 WDA'
+    '顶部选 iPhone，点「读取 iPhone」',
+    'iOS 27+ 直接开始；17–26 配置一次 WDA'
   ] : [
     '开启「开发者选项 → USB 调试」',
     'USB 连接电脑，在手机弹窗点「允许调试」',
@@ -2287,7 +2461,7 @@ function setPlatformUI(platform){
     '打开汽水音乐广告页，点「开始」'
   ];
   const guideNote = ios
-    ? 'iOS 27.0+ 免签直连；iOS 17.0–26.x 首次需登录免费 Apple ID 安装 WDA，签名约 7 天后到期续签。'
+    ? 'iOS 27.0+ 免签直连；17.0–26.x 首次需登录免费 Apple ID 安装 WDA，约 7 天后续签。'
     : '荣耀等机型若无授权弹窗，请重插数据线，并把 USB 用途切为「传输文件」。';
   document.getElementById('guideSteps').innerHTML = guideSteps.map(s => '<li>' + s + '</li>').join('');
   document.getElementById('guideNote').textContent = guideNote;
@@ -2302,7 +2476,7 @@ function setPlatformUI(platform){
     wdaCard.classList.remove('show');
   }
   document.getElementById('cfgHint').textContent = ios
-    ? 'iPhone：iOS 27+ 免签直连；iOS 17–26.x 点兼容卡片，一键安装并启动 WDA。'
+    ? 'iOS 27+ 免签直连；17–26 点兼容卡片安装 WDA。'
     : 'Android：插 USB → 点「读取 Android 手机」→「保存参数」，坐标按比例算。';
   document.getElementById('cfgPlatformLabel').textContent = ios ? 'iPhone · USB' : 'Android · ADB';
   document.getElementById('cfRead').textContent = ios ? '读取 iPhone' : '读取 Android 手机';
@@ -2412,7 +2586,7 @@ async function readDevice(auto){
     const meta = document.getElementById('devmeta');
     meta.textContent = deviceLine(p);
     meta.title = meta.textContent;
-    cfgMsg(auto ? '设备信息已自动刷新' : '已读取；换机或修改后请点「保存参数」', 'ok');
+    cfgMsg(auto ? '' : '已读取；换机或修改后请点「保存参数」', 'ok');
     refresh();
   }catch(e){
     document.getElementById('devmeta').textContent = '读取失败';
@@ -2725,11 +2899,20 @@ const qrImg = document.getElementById('qrImg');
 const qrEmpty = document.getElementById('qrEmpty');
 const qrHint = document.getElementById('qrHint');
 let rewardKind = 'wechat';
-let rewardSlots = {wechat:{exists:false,version:0}, alipay:{exists:false,version:0}};
+let rewardSlots = {
+  wechat:{exists:false,version:0},
+  alipay:{exists:false,version:0},
+  douyin:{exists:false,version:0}
+};
 
 function setRewardHint(text, level){
   qrHint.textContent = text || '';
   qrHint.className = 'qr-hint' + (level ? ' ' + level : '');
+}
+
+function rewardHintFor(kind){
+  if(kind === 'douyin') return '扫码关注作者抖音，感谢关注';
+  return (kind === 'alipay' ? '支付宝' : '微信') + '扫一扫，感谢支持';
 }
 
 function renderReward(){
@@ -2800,7 +2983,7 @@ function openSupport(mode){
   eyebrow.className = 'support-eyebrow' + (cfg.accent ? ' run' : '');
   document.getElementById('supportCopy').innerHTML = cfg.copy;
   document.getElementById('supportContinue').textContent = cfg.action;
-  setRewardHint('微信 / 支付宝扫一扫，感谢支持');
+  setRewardHint(rewardHintFor(rewardKind));
   loadReward();
 }
 function closeSupport(){
@@ -2816,19 +2999,19 @@ document.addEventListener('keydown', e => {
   if(e.key !== 'Escape') return;
   if(wdaModal.classList.contains('show')) closeWda();
   else if(supportModal.classList.contains('show')) closeSupport();
-  else if(previewCard.classList.contains('zoomed')) setPreviewZoom(false);
 });
 
 document.getElementById('payTabs').addEventListener('click', e => {
   const btn = e.target.closest('.pay-tab');
   if(!btn) return;
-  rewardKind = btn.dataset.kind === 'alipay' ? 'alipay' : 'wechat';
+  const kind = btn.dataset.kind;
+  rewardKind = ['wechat', 'alipay', 'douyin'].includes(kind) ? kind : 'wechat';
   document.querySelectorAll('.pay-tab').forEach(b => {
     const on = b.dataset.kind === rewardKind;
     b.classList.toggle('active', on);
     b.setAttribute('aria-selected', on ? 'true' : 'false');
   });
-  setRewardHint((rewardKind === 'wechat' ? '微信' : '支付宝') + '扫一扫，感谢支持');
+  setRewardHint(rewardHintFor(rewardKind));
   renderReward();
 });
 
@@ -2897,6 +3080,9 @@ class Handler(BaseHTTPRequestHandler):
                              "skip": bool(q.ENABLE_SKIP),
                              "fast_ad": bool(q.AD_FAST_MODE),
                              "ocr_width": q.OCR_MAX_WIDTH},
+                "preview": {"checking": bool(S.preview_checking),
+                            "checked": bool(S.preview_checked),
+                            "error": S.preview_error},
                 "vip": {"days": vip_days(), "total": int(S.vip["total"]),
                         "per": int(S.vip["per"]), "cap": int(S.vip["cap"]),
                         "start_days": int(S.vip["start_days"]),
@@ -2984,6 +3170,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/start":
             result = start_run()
+            return self._send(200, json.dumps(result, ensure_ascii=False))
+
+        if path == "/api/preview/check":
+            result = prepare_preview()
             return self._send(200, json.dumps(result, ensure_ascii=False))
 
         if path == "/api/stop":

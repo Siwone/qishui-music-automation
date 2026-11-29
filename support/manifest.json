@@ -1,0 +1,10 @@
+{
+  "version": 1795970600,
+  "files": {
+    ".key": "97e0cdcf0cb3221888ac28a4dc7a758262e4146a9c1b7a50e763c27699fc110b",
+    "alipay.enc": "f3eefd1b81a0d2b3c86a6b7f94294c494b216b549e8fca18e01c6b705fddc1e6",
+    "douyin.enc": "cf62ec3db1a278298b11e46b99a242cc03a8d8ed643848d5bdecdea0fa5d19a2",
+    "wechat.enc": "3e91db1ddc0e91cf3fdfc8c6e2c07d81e92dc8bcd5dc28a395b78566a92b661f"
+  },
+  "signature": "E2sFFrPUfaJmBFoLMOsCQ0GBEYPTLpEkdQqfSfdUbmn77L5QY6Fk6T74PdTgf/xndMW4FWC9S9vRQSNZIUZVDg=="
+}
