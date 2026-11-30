@@ -13,6 +13,7 @@
       广告该播多久还是多久，本脚本只负责替你点“领取奖励 / 继续观看 / 跳过”。
 """
 import json
+import math
 import os
 import re
 import shutil
@@ -25,6 +26,8 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime
 
+import screen_adapt
+
 # Windows 控制台默认 GBK，强制 UTF-8 避免中文 print 报错
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -34,7 +37,7 @@ except Exception:
 
 # ================== 配置区 ==================
 # 领奖目标（按优先级，先点靠前的）
-REWARD_TARGETS = ["领取奖励", "继续观看"]
+REWARD_TARGETS = ["继续互动", "领取奖励", "继续观看"]
 # 关闭类目标：先退出会挡住流程的互动弹窗，再关闭广告结束页右上角的「领取成功」胶囊
 CLOSE_TARGETS = ["坚持退出", "退出不看了", "领取成功"]
 # 「xx秒后 / xx s 后进入直播间 [取消]」：文字需同时含倒计时和「进入直播间」，
@@ -48,6 +51,23 @@ AD_FAST_FALLBACK_EVERY = 4  # 极速模式下每几轮补扫一次底部/免费�
 CLOSE_SYMBOLS = ("×", "✕", "✖")
 PREMIUM_HINTS = ("续费会员", "续费专享", "会员享专属特权", "连续包月",
                  "连续包年", "到期自动续费", "开通会员")
+
+OVERLAY_CLOSE_LABELS = (
+    "关闭广告", "跳过广告", "关闭", "跳过", "我知道了", "知道了",
+    "以后再说", "暂不", "暂不需要", "残忍离开", "放弃福利",
+    "X", "x", "×", "✕", "✖",
+)
+OVERLAY_FORBIDDEN = (
+    "领取奖励", "领取成功", "继续互动", "继续观看",
+    "秒后", "可领取", "免费听", "第", "坚持退出",
+)
+COUPON_HINTS = (
+    "购物券", "优惠券", "满减券", "代金券", "红包",
+    "恭喜获得", "点击使用", "后过期",
+)
+OVERLAY_SCAN_IDLE = 5       # 连续 5 轮没找到按钮才尝试关闭未知遮挡
+OVERLAY_SCAN_EVERY = 3      # 之后每 3 轮做一次遮挡扫描
+OVERLAY_BACK_IDLE = 60      # 连续 60 轮仍无目标才返回/重启，避免误退广告
 
 USE_UIAUTOMATOR = False     # True / False / "auto"。默认关：它看不到弹窗等覆盖层，会抢占 OCR
 OCR_SCORE = 0.5             # OCR 置信度下限
@@ -64,6 +84,7 @@ UIA_MAX_FAIL = 3            # 连续失败几次后自动关闭 uiautomator
 
 # 各目标允许点击的区域（相对屏幕宽高 0~1）
 TARGET_ROI = {
+    "继续互动": {"x": (0.20, 0.80), "y": (0.30, 0.78)},
     "领取奖励": {"x": (0.20, 0.80), "y": (0.30, 0.78)},
     "继续观看": {"x": (0.20, 0.80), "y": (0.30, 0.78)},
     "领取成功": {"x": (0.55, 1.00), "y": (0.00, 0.20)},
@@ -73,7 +94,7 @@ TARGET_ROI = {
     "跳过":     {"x": (0.55, 1.00), "y": (0.00, 0.20)},
     "关闭广告": {"x": (0.55, 1.00), "y": (0.00, 0.20)},
 }
-CENTER_TARGETS = {"领取奖励", "继续观看"}
+CENTER_TARGETS = {"继续互动", "领取奖励", "继续观看"}
 # 首页「免费听N天」按钮固定在底部右侧，局部识别比整屏 OCR 快很多
 FREE_LISTEN_ROI = (0.55, 0.73, 0.97, 0.90)
 # 自动流程只识别按钮附近的小区域。iOS 全屏 OCR 约 5-7 秒，小区域通常 0.2-1.5 秒。
@@ -109,7 +130,8 @@ def _apply_profile_settings():
 
 def configure_platform(platform=None, wda=None, bundle=None):
     """页面上临时切换平台时调用；不写文件，点保存后才持久化。"""
-    global PLATFORM, IOS_WDA_URL, IOS_BUNDLE_ID, IOS_LAST_ERROR, IOS_CORE_LAST_ERROR, screen_cache
+    global PLATFORM, IOS_WDA_URL, IOS_BUNDLE_ID, IOS_LAST_ERROR, IOS_CORE_LAST_ERROR
+    global screen_cache, CONTENT_FRAME
     platform = str(platform or "").strip().lower()
     if platform in ("android", "ios"):
         PLATFORM = platform
@@ -120,6 +142,8 @@ def configure_platform(platform=None, wda=None, bundle=None):
     IOS_LAST_ERROR = ""
     IOS_CORE_LAST_ERROR = ""
     screen_cache = None
+    CONTENT_FRAME = None
+    _content_frame_cache.update(v=None, screen=None, ts=0.0)
     _device_cache.update(v=None, ts=0.0)
     _ios_device_cache.update(v=None, ts=0.0)
     _wda_status_cache.update(v=None, ts=0.0)
@@ -212,6 +236,12 @@ click_seq = 0
 ocr_engine = None
 last_ocr_ts = 0.0
 screen_cache = None
+
+# Android 折叠屏/平行视界/分屏时，App 只占屏幕中间一块，四周是黑边。
+# 这里缓存 App 内容窗口在整张截图里的像素范围，ROI 全部按内容窗口换算。
+CONTENT_FRAME = None
+_content_frame_cache = {"v": None, "screen": None, "ts": 0.0}
+ANDROID_APP_ID = "com.luna.music"
 muted = False
 saved_volume = None
 uia_ok = None
@@ -372,6 +402,7 @@ def _get_android_device_info(serial=None, force=False):
         "physical_height": 0,
         "density": 0,
         "physical_density": 0,
+        "display_profile": "",
         "error": "",
     }
 
@@ -464,6 +495,7 @@ def _get_android_device_info(serial=None, force=False):
         info["physical_width"], info["physical_height"] = info["width"], info["height"]
     if not info["physical_density"]:
         info["physical_density"] = info["density"]
+    info["display_profile"] = profile_text(info["width"], info["height"])
     info["connected"] = bool(info["width"] and info["height"])
     if not info["connected"]:
         info["error"] = "设备已连接，但读取不到屏幕尺寸：请解锁手机后重试"
@@ -795,6 +827,7 @@ def get_ios_device_info(force=False):
         "points_height": 0,
         "scale": 0,
         "density": 0,
+        "display_profile": "",
         "wda": IOS_WDA_URL,
         "bundle": IOS_BUNDLE_ID,
         "developer_mode": None,
@@ -846,6 +879,7 @@ def get_ios_device_info(force=False):
             info["points_width"] = int(round(physical_w / scale)) if physical_w else 0
             info["points_height"] = int(round(physical_h / scale)) if physical_h else 0
             info["density"] = int(round(scale * 160))
+        info["display_profile"] = profile_text(info["width"], info["height"])
         info["developer_mode"] = core_probe.get("developer_mode")
         info["connected"] = True
         info["ready"] = core_ready
@@ -946,6 +980,7 @@ def get_ios_device_info(force=False):
     if scale > 0:
         info["scale"] = round(scale, 2)
         info["density"] = int(round(scale * 160))
+    info["display_profile"] = profile_text(info["width"], info["height"])
     info["connected"] = bool(win_w and win_h)
     info["ready"] = info["connected"]
     info["state"] = "device" if info["connected"] else "wda"
@@ -1028,6 +1063,116 @@ def set_screen_size(w, h):
     global screen_cache
     if w and h:
         screen_cache = (int(w), int(h))
+
+
+def _parse_window_frame(text, sw, sh):
+    """从 dumpsys window 输出里找 Qishui 主窗口的像素范围。"""
+    if not text:
+        return None
+    best = None
+    best_area = 0
+    for block in re.split(r"(?=Window\s*#)", text):
+        if ANDROID_APP_ID not in block:
+            continue
+        frames = []
+        for pat in (
+            r"mFrame=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]",
+            r"mBounds=Rect\((-?\d+),\s*(-?\d+)\s*-\s*(-?\d+),\s*(-?\d+)\)",
+            r"(?<!m)frame=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]",
+        ):
+            frames.extend(re.findall(pat, block))
+        for raw in frames:
+            try:
+                x1, y1, x2, y2 = (int(v) for v in raw)
+            except Exception:
+                continue
+            x1, x2 = max(0, min(x1, x2)), min(sw, max(x1, x2))
+            y1, y2 = max(0, min(y1, y2)), min(sh, max(y1, y2))
+            fw, fh = x2 - x1, y2 - y1
+            if fw < sw * 0.25 or fh < sh * 0.25:
+                continue
+            area = fw * fh
+            if area > best_area:
+                best_area = area
+                best = (x1, y1, x2, y2)
+    if not best:
+        return None
+    x1, y1, x2, y2 = best
+    # 几乎铺满整屏时按全屏处理，省掉后续换算。
+    if (x1 <= sw * 0.015 and y1 <= sh * 0.015
+            and x2 >= sw * 0.985 and y2 >= sh * 0.985):
+        return None
+    return best
+
+
+def refresh_content_frame(sw=None, sh=None, force=False):
+    """刷新 Android App 内容窗口；标准手机返回 None，折叠屏返回实际窗口。"""
+    global CONTENT_FRAME
+    if sw is None or sh is None:
+        sw, sh = screen_size()
+    sw, sh = int(sw), int(sh)
+    now = time.time()
+    cache = _content_frame_cache
+    if (not force and cache["screen"] == (sw, sh)
+            and now - cache["ts"] < 8.0):
+        CONTENT_FRAME = cache["v"]
+        return CONTENT_FRAME
+    cache.update(screen=(sw, sh), ts=now)
+    if PLATFORM != "android":
+        CONTENT_FRAME = None
+        cache["v"] = None
+        return None
+    # 主流直板机几乎都是全屏，跳过 dumpsys，避免每轮多花几百毫秒。
+    # 只有折叠屏内屏/平板/分屏（宽高比接近 1:1，或屏幕很宽）才需要探测。
+    lo, hi = sorted((int(sw), int(sh)))
+    if hi <= 0 or lo <= 0 or (hi / float(lo) >= 1.60 and lo < 1400):
+        CONTENT_FRAME = None
+        cache["v"] = None
+        return None
+    out = adb(["shell", "dumpsys", "window", "windows"], timeout=8)
+    frame = _parse_window_frame(out, sw, sh)
+    CONTENT_FRAME = frame
+    cache["v"] = frame
+    return frame
+
+
+def content_frame_for(screen):
+    """返回 (x1, y1, x2, y2)，坐标基于当前整张截图。"""
+    if screen is None:
+        return (0, 0, 0, 0)
+    shape = getattr(screen, "shape", None)
+    if not shape or len(shape) < 2:
+        sw, sh = screen_size()
+        return (0, 0, int(sw), int(sh))
+    h, w = shape[:2]
+    frame = refresh_content_frame(w, h)
+    if not frame:
+        return (0, 0, w, h)
+    x1, y1, x2, y2 = frame
+    if x2 - x1 < w * 0.2 or y2 - y1 < h * 0.2:
+        return (0, 0, w, h)
+    return frame
+
+
+def content_size(screen=None):
+    """App 内容区域尺寸；没有截图时用缓存的屏幕尺寸。"""
+    if screen is not None:
+        x1, y1, x2, y2 = content_frame_for(screen)
+        return (max(0, x2 - x1), max(0, y2 - y1))
+    frame = refresh_content_frame()
+    if frame:
+        return (frame[2] - frame[0], frame[3] - frame[1])
+    return screen_size()
+
+
+def screen_profile(screen=None):
+    w, h = content_size(screen)
+    return screen_adapt.profile(w, h)
+
+
+def profile_text(w, h):
+    p = screen_adapt.profile(int(w or 0), int(h or 0))
+    return "%s %s:1" % (p["name"], p["aspect"])
 
 
 def ios_screenshot():
@@ -1212,10 +1357,22 @@ def text_match(recognized, target):
     return hit >= max(2, len(b) - 1)
 
 
-def in_roi(cx, cy, sw, sh, target):
+def in_roi(cx, cy, sw, sh, target, frame=None):
     roi = TARGET_ROI.get(target, {"x": (0.0, 1.0), "y": (0.0, 1.0)})
     (x0, x1), (y0, y1) = roi["x"], roi["y"]
-    return x0 * sw <= cx <= x1 * sw and y0 * sh <= cy <= y1 * sh
+    if frame:
+        fx1, fy1, fx2, fy2 = frame
+        fw, fh = fx2 - fx1, fy2 - fy1
+        if fw <= 0 or fh <= 0:
+            return False
+        rx = (cx - fx1) / float(fw)
+        ry = (cy - fy1) / float(fh)
+    else:
+        if sw <= 0 or sh <= 0:
+            return False
+        rx = cx / float(sw)
+        ry = cy / float(sh)
+    return x0 <= rx <= x1 and y0 <= ry <= y1
 
 
 # ------------------------- 通道一：OCR（主） -------------------------
@@ -1249,6 +1406,7 @@ def screenshot():
     if img is not None:
         h, w = img.shape[:2]
         set_screen_size(w, h)  # 以真实截图为准，避免 wm size 分辨率不一致
+        refresh_content_frame(w, h)
     return img
 
 
@@ -1364,10 +1522,15 @@ def _ocr_region(screen, roi):
     if screen is None:
         return []
     h, w = screen.shape[:2]
-    x1 = max(0, min(w - 1, int(w * roi[0])))
-    y1 = max(0, min(h - 1, int(h * roi[1])))
-    x2 = max(x1 + 1, min(w, int(w * roi[2])))
-    y2 = max(y1 + 1, min(h, int(h * roi[3])))
+    fx1, fy1, fx2, fy2 = content_frame_for(screen)
+    fw, fh = fx2 - fx1, fy2 - fy1
+    if fw <= 0 or fh <= 0:
+        return []
+    roi = screen_adapt.adapt_roi(roi, fw, fh)
+    x1 = max(fx1, min(fx2 - 1, fx1 + int(fw * roi[0])))
+    y1 = max(fy1, min(fy2 - 1, fy1 + int(fh * roi[1])))
+    x2 = max(x1 + 1, min(fx2, fx1 + int(fw * roi[2])))
+    y2 = max(y1 + 1, min(fy2, fy1 + int(fh * roi[3])))
     crop = screen[y1:y2, x1:x2]
     if crop.size == 0:
         return []
@@ -1521,24 +1684,7 @@ def _is_close_label(label):
         return True
     if compact.endswith(CLOSE_SYMBOLS):
         return True
-    if "可领取奖励" in compact and any(sym in compact for sym in CLOSE_SYMBOLS):
-        return True
     return False
-
-
-def _click_close_node(node, source, screen=None, target="关闭弹层"):
-    """点 OCR 节点里的关闭符号；合并文本时点包围盒右侧，避免点到文字中心。"""
-    if not node:
-        return False
-    label, cx, cy, x1, y1, x2, y2 = node[:7]
-    if any(sym in label for sym in CLOSE_SYMBOLS) or str(label).strip() in ("X", "x"):
-        gap = max(4, int((x2 - x1) * 0.07))
-        tx = max(x1 + 2, x2 - gap)
-        ty = cy
-    else:
-        tx, ty = cx, cy
-    do_click(tx, ty, target, label, source, screen)
-    return True
 
 
 def _find_close_icon(screen, box):
@@ -1651,21 +1797,336 @@ def try_close_premium_popup(screen, nodes, source="ocr"):
     return True
 
 
-def try_close_capsule(screen, nodes, source="ocr"):
-    """关闭顶部「15秒后可领取奖励 × / 领取成功 ×」这类胶囊。"""
+def _close_label_base(label):
+    raw = str(label or "").strip()
+    compact = normalize_text(label)
+    # normalize_text removes a standalone close glyph, so preserve it here.
+    if not compact and raw in ("X", "x", "×", "✕", "✖"):
+        compact = raw
+    base = compact
+    for sym in ("×", "✕", "✖", "X", "x"):
+        if base.endswith(sym):
+            base = base[:-1].strip()
+            break
+    if not base:
+        base = compact
+    return compact, base
+
+
+def _top_capsule_present(nodes):
+    """Return whether OCR saw the reward countdown capsule."""
     for node in nodes or []:
-        if not _is_close_label(node[0]):
+        try:
+            label = normalize_text(node[0])
+        except Exception:
             continue
-        return _click_close_node(node, source, screen, "广告浮层关闭")
+        if label and any(hint in label for hint in
+                         ("秒后", "可领取", "领取奖励", "领取成功")):
+            return True
+    return False
+
+
+def find_close_label_node(nodes, screen=None):
+    """在 OCR 节点里找真正独立的关闭文字，避开「15秒后可领取奖励 ×」。"""
+    best = None
+    best_rank = None
+    top_capsule = _top_capsule_present(nodes)
+    h = w = 0
+    frame = None
+    if screen is not None:
+        shape = getattr(screen, "shape", None)
+        if shape and len(shape) >= 2:
+            h, w = int(shape[0]), int(shape[1])
+            frame = content_frame_for(screen)
+    for node in nodes or []:
+        compact, base = _close_label_base(node[0])
+        if not compact or len(compact) > 10:
+            continue
+        if any(hint in compact for hint in OVERLAY_FORBIDDEN):
+            continue
+        if base not in OVERLAY_CLOSE_LABELS:
+            continue
+        symbol_only = compact in CLOSE_SYMBOLS or compact in ("X", "x")
+        if symbol_only and top_capsule and w and h:
+            # A bare X in the top reward capsule is the countdown control,
+            # not an overlay close button.
+            fx1, fy1, fx2, fy2 = frame or (0, 0, w, h)
+            fw, fh = max(1, fx2 - fx1), max(1, fy2 - fy1)
+            relx = (node[1] - fx1) / float(fw)
+            rely = (node[2] - fy1) / float(fh)
+            if rely < 0.22 and relx > 0.35:
+                continue
+        rank = (len(base), node[2])
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            best = node
+    return best
+
+
+def _line_angle(x1, y1, x2, y2):
+    angle = math.degrees(math.atan2(y2 - y1, x2 - x1))
+    if angle < 0:
+        angle += 180
+    return angle
+
+
+def _line_cross(a, b):
+    x1, y1, x2, y2 = a[:4]
+    x3, y3, x4, y4 = b[:4]
+    div = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4)
+    if abs(div) < 1e-6:
+        return None
+    px = ((x1 * y2 - y1 * x2) * (x3 - x4)
+          - (x1 - x2) * (x3 * y4 - y3 * x4)) / div
+    py = ((x1 * y2 - y1 * x2) * (y3 - y4)
+          - (y1 - y2) * (x3 * y4 - y3 * x4)) / div
+    return px, py
+
+
+def find_visual_x(screen, roi=(0.0, 0.55, 1.0, 1.0), skip=None,
+                  protect_top_capsule=True):
+    """找独立 X 关闭图标。返回 (x, y, score) 或 None。
+
+    只接受两条对角线交叉、长度接近且交点靠近中点的图形，避免把广告
+    画面里的文字或图案当成关闭按钮。
+    """
+    if screen is None:
+        return None
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return None
+    h, w = screen.shape[:2]
+    fx1, fy1, fx2, fy2 = content_frame_for(screen)
+    fw, fh = fx2 - fx1, fy2 - fy1
+    if fw <= 0 or fh <= 0:
+        return None
+    x0 = max(fx1, fx1 + int(fw * roi[0]))
+    x1 = min(fx2, fx1 + int(fw * roi[2]))
+    y0 = max(fy1, fy1 + int(fh * roi[1]))
+    y1 = min(fy2, fy1 + int(fh * roi[3]))
+    if x1 - x0 < 40 or y1 - y0 < 40:
+        return None
+    crop = screen[y0:y1, x0:x1]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    gray = cv2.GaussianBlur(gray, (3, 3), 0)
+    edges = cv2.Canny(gray, 35, 100)
+    min_len = max(16, int(fw * 0.016))
+    lines = cv2.HoughLinesP(
+        edges, 1, np.pi / 180.0, threshold=15,
+        minLineLength=min_len, maxLineGap=6,
+    )
+    if lines is None:
+        return None
+    segs = []
+    for raw in lines.reshape(-1, 4):
+        lx1, ly1, lx2, ly2 = (int(v) for v in raw)
+        length = math.hypot(lx2 - lx1, ly2 - ly1)
+        angle = _line_angle(lx1, ly1, lx2, ly2)
+        if 18 <= length <= max(140, int(fw * 0.14)) and (
+                25 <= angle <= 65 or 115 <= angle <= 155):
+            segs.append((lx1, ly1, lx2, ly2, length, angle))
+    best = None
+    best_score = 0.0
+    min_pair_len = max(24, fw * 0.030)
+    for i in range(len(segs)):
+        for j in range(i + 1, len(segs)):
+            a, b = segs[i], segs[j]
+            if not ((25 <= a[5] <= 65 and 115 <= b[5] <= 155)
+                    or (25 <= b[5] <= 65 and 115 <= a[5] <= 155)):
+                continue
+            if min(a[4], b[4]) < min_pair_len:
+                continue
+            if max(a[4], b[4]) > min(a[4], b[4]) * 2.5:
+                continue
+            cross = _line_cross(a, b)
+            if not cross:
+                continue
+            px, py = cross
+            ratios = []
+            inside = True
+            for seg in (a, b):
+                mx, my = (seg[0] + seg[2]) / 2.0, (seg[1] + seg[3]) / 2.0
+                if math.hypot(px - mx, py - my) > seg[4] * 0.80:
+                    inside = False
+                    break
+                d1 = math.hypot(px - seg[0], py - seg[1])
+                d2 = math.hypot(px - seg[2], py - seg[3])
+                lo, hi = sorted((d1, d2))
+                ratios.append(hi / max(lo, 1.0))
+                if not (min(seg[0], seg[2]) - 3 <= px <= max(seg[0], seg[2]) + 3
+                        and min(seg[1], seg[3]) - 3 <= py <= max(seg[1], seg[3]) + 3):
+                    inside = False
+                    break
+            if not inside or max(ratios) > 2.4:
+                continue
+            score = min(a[4], b[4]) * (2.4 / max(ratios))
+            if score <= best_score:
+                continue
+            absx, absy = x0 + px, y0 + py
+            # 顶部「15秒后可领取奖励 ×」所在的胶囊区域绝不能点。
+            if (protect_top_capsule and absx > fx1 + fw * 0.60
+                    and absy < fy1 + fh * 0.20):
+                continue
+            if skip:
+                skip_x, skip_y = fw * 0.10, fh * 0.06
+                if any(abs(absx - sx) < skip_x and abs(absy - sy) < skip_y
+                       for sx, sy in skip):
+                    continue
+            # 局部对比：X 的两条对角线应比圆内背景更亮或更暗。
+            radius = int(max(10, min(a[4], b[4]) * 0.75))
+            cx, cy = int(round(absx)), int(round(absy))
+            patch = gray[max(0, cy - y0 - radius):cy - y0 + radius + 1,
+                         max(0, cx - x0 - radius):cx - x0 + radius + 1]
+            contrast = 0.0
+            if patch.size:
+                diag_mask = np.zeros(patch.shape, np.uint8)
+                ph, pw = patch.shape[:2]
+                cv2.line(diag_mask, (0, 0), (pw - 1, ph - 1), 255, 5)
+                cv2.line(diag_mask, (pw - 1, 0), (0, ph - 1), 255, 5)
+                diag_vals = patch[diag_mask > 0]
+                rest_vals = patch[diag_mask == 0]
+                if diag_vals.size and rest_vals.size:
+                    contrast = float(np.percentile(diag_vals, 85)
+                                     - np.percentile(rest_vals, 50))
+            if abs(contrast) < 10:
+                continue
+            best_score = score
+            best = (absx, absy, score)
+    return best
+
+
+def _coupon_close_point(screen, nodes):
+    """优惠券类弹层：X 在卡片正下方，按 OCR 卡片底边推算。"""
+    if screen is None or not nodes:
+        return None
+    coupons = [n for n in nodes
+               if any(hint in n[0] for hint in COUPON_HINTS)]
+    if len(coupons) < 2:
+        return None
+    joined = "".join(n[0] for n in coupons)
+    if not any(hint in joined for hint in ("券", "红包", "后过期")):
+        return None
+    h, w = screen.shape[:2]
+    fx1, fy1, fx2, fy2 = content_frame_for(screen)
+    fw, fh = fx2 - fx1, fy2 - fy1
+    bottom = max(n[6] for n in coupons)
+    xs = sorted(n[1] for n in coupons)
+    cx = xs[len(xs) // 2]
+    cy = bottom + int(fh * 0.065)
+    cy = min(max(cy, fy1 + int(fh * 0.68)), fy1 + int(fh * 0.94))
+    if not (fx1 + fw * 0.15 < cx < fx1 + fw * 0.85):
+        cx = fx1 + fw // 2
+    # 卡片下方通常是深色遮罩；亮底页面上不盲点，交给视觉 X。
+    radius = max(12, int(fw * 0.05))
+    cx_i, cy_i = int(cx), int(cy)
+    patch = screen[max(fy1, cy_i - radius):min(fy2, cy_i + radius),
+                   max(fx1, cx_i - radius):min(fx2, cx_i + radius)]
+    if not patch.size:
+        return None
+    if float(patch.mean()) > 135:
+        return None
+    return (cx_i, cy_i)
+
+
+def _has_actionable_reward(nodes):
+    """True for a reward button, but not for the top countdown capsule."""
+    for node in nodes or []:
+        label = normalize_text(node[0])
+        if not any(target in label for target in REWARD_TARGETS):
+            continue
+        if "秒后" in label or "可领取" in label:
+            continue
+        return True
+    return False
+
+
+def try_close_overlay(screen, nodes, source="ocr", idle=0, extra_nodes=None):
+    """识别不到流程按钮时，关闭随机广告/优惠券/弹窗遮挡。"""
     if screen is None:
         return False
-    h, w = screen.shape[:2]
-    icon = _find_close_icon(screen, (int(w * 0.55), 0, int(w * 0.995), int(h * 0.2)))
-    if not icon:
+    # Never close a real reward dialog while the reward button is present.
+    if _has_actionable_reward(nodes):
         return False
-    label, cx, cy, x1, y1, x2, y2 = icon
-    do_click(cx, cy, "广告浮层关闭", label, source, screen)
-    return True
+    node = find_close_label_node(nodes, screen)
+    if node:
+        do_click(node[1], node[2], "关闭遮挡", node[0], source, screen)
+        return True
+    if idle < OVERLAY_SCAN_IDLE:
+        return False
+    if (idle - OVERLAY_SCAN_IDLE) % OVERLAY_SCAN_EVERY != 0:
+        return False
+
+    merged = _merge_ocr_nodes(nodes, extra_nodes)
+    node = find_close_label_node(merged, screen)
+    if node:
+        do_click(node[1], node[2], "关闭遮挡", node[0], source, screen)
+        return True
+
+    # 先扫弹层中部标题。优惠券/红包弹层的标题通常在这里，确认后再找 X，
+    # 避免把普通广告画面里的图案误当成关闭按钮。
+    title_nodes = _ocr_region(screen, (0.0, 0.28, 1.0, 0.55))
+    merged = _merge_ocr_nodes(merged, title_nodes)
+    if _has_actionable_reward(title_nodes):
+        return False
+    node = find_close_label_node(title_nodes, screen)
+    if node:
+        do_click(node[1], node[2], "关闭遮挡", node[0], source, screen)
+        return True
+
+    if _has_actionable_reward(merged):
+        return False
+    reward_nodes = [n for n in merged
+                    if any(t in n[0] for t in REWARD_TARGETS)]
+    has_coupon = any(any(hint in n[0] for hint in COUPON_HINTS)
+                     for n in merged)
+    protect_top_capsule = _top_capsule_present(merged)
+    skip = [(n[1], n[2]) for n in reward_nodes] or None
+    cand = None
+    if has_coupon:
+        # 只有确认是「券/红包」这类弹层时才在广告画面中部找 X，
+        # 避免把广告创意里的图案当成关闭按钮。
+        cand = find_visual_x(screen, (0.0, 0.55, 1.0, 1.0), skip=skip,
+                             protect_top_capsule=protect_top_capsule)
+        if not cand:
+            cand = find_visual_x(screen, (0.45, 0.0, 1.0, 0.45), skip=skip,
+                                 protect_top_capsule=protect_top_capsule)
+    else:
+        # 普通广告只在最底部窄条找图形 X，误点概率更低。
+        cand = find_visual_x(screen, (0.0, 0.88, 1.0, 1.0), skip=skip,
+                             protect_top_capsule=protect_top_capsule)
+        if not cand and not protect_top_capsule:
+            # Some injected ads put the only X in the top-right corner.  Do
+            # not use this area when a reward countdown capsule is present.
+            cand = find_visual_x(screen, (0.55, 0.0, 1.0, 0.30), skip=skip,
+                                 protect_top_capsule=False)
+    if cand:
+        do_click(int(round(cand[0])), int(round(cand[1])),
+                 "关闭遮挡X", "visual-x", source, screen)
+        return True
+
+    # 图形 X 没找到时，再补扫弹层中下部，专治优惠券和文字关闭按钮。
+    bottom_nodes = _ocr_region(screen, (0.0, 0.52, 1.0, 0.90))
+    merged = _merge_ocr_nodes(merged, bottom_nodes)
+    node = find_close_label_node(bottom_nodes, screen)
+    if node:
+        do_click(node[1], node[2], "关闭遮挡", node[0], source, screen)
+        return True
+    if not has_coupon and any(any(hint in n[0] for hint in COUPON_HINTS)
+                              for n in bottom_nodes):
+        cand = find_visual_x(screen, (0.0, 0.55, 1.0, 1.0), skip=skip,
+                             protect_top_capsule=protect_top_capsule)
+        if cand:
+            do_click(int(round(cand[0])), int(round(cand[1])),
+                     "关闭遮挡X", "visual-x", source, screen)
+            return True
+
+    point = _coupon_close_point(screen, merged)
+    if point:
+        do_click(point[0], point[1], "关闭优惠券", "coupon", source, screen)
+        return True
+    return False
 
 
 def match_and_click(nodes, source, screen=None, targets=None):
@@ -1676,6 +2137,7 @@ def match_and_click(nodes, source, screen=None, targets=None):
     if try_cancel_live_enter(nodes, source):
         return "取消"
     sw, sh = screen_size()
+    frame = content_frame_for(screen) if screen is not None else None
     # 领奖优先，其次“领取成功 / 退出不看了”（关广告），最后才跳过
     if targets is None:
         targets = REWARD_TARGETS + CLOSE_TARGETS + (SKIP_TARGETS if ENABLE_SKIP else [])
@@ -1686,7 +2148,9 @@ def match_and_click(nodes, source, screen=None, targets=None):
             label, cx, cy = node[0], node[1], node[2]
             if not text_match(label, target):
                 continue
-            if not in_roi(cx, cy, sw, sh, target):
+            if target in REWARD_TARGETS and len(normalize_text(label)) > 10:
+                continue
+            if not in_roi(cx, cy, sw, sh, target, frame):
                 continue
             cands.append(node)
         if not cands:
@@ -1742,10 +2206,6 @@ def fast_scan_and_click(screen, source="ocr", idle=0):
     if hit:
         return hit, visible_nodes
 
-    # 顶部「xx秒后可领取奖励 ×」不是目标按钮，优先把浮层关掉再继续。
-    if try_close_capsule(screen, top_nodes, source):
-        return "广告浮层关闭", visible_nodes
-
     hit = match_and_click(top_nodes, source, screen, targets=CLOSE_TARGETS)
     if hit:
         return hit, visible_nodes
@@ -1754,6 +2214,27 @@ def fast_scan_and_click(screen, source="ocr", idle=0):
         hit = match_and_click(top_nodes, source, screen, targets=SKIP_TARGETS)
         if hit:
             return hit, visible_nodes
+
+    # 长时间没有流程按钮：先确认是不是停在首页（首页有「免费听N天」），
+    # 不是首页才去关闭随机广告/优惠券遮挡，避免在首页误点。
+    if idle >= OVERLAY_SCAN_IDLE and (idle == OVERLAY_SCAN_IDLE or idle % 4 == 0):
+        home_nodes = _ocr_region(screen, FREE_LISTEN_ROI)
+        days = _parse_free_days_nodes(home_nodes)
+        if days is not None:
+            LAST_FREE_DAYS = days
+        for node in home_nodes:
+            if "免费听" in node[0]:
+                do_click(node[1], node[2], "免费听", node[0], source, screen)
+                return "免费听", _merge_ocr_nodes(visible_nodes, home_nodes)
+
+    if try_close_overlay(screen, visible_nodes, source, idle=idle):
+        return "关闭遮挡", visible_nodes
+
+    # 兜底：遮挡始终关不掉时返回上一层，避免一条广告卡死整个挂机。
+    if idle >= OVERLAY_BACK_IDLE and (idle - OVERLAY_BACK_IDLE) % 15 == 0:
+        print(f"  ⚠️  连续 {idle} 轮无目标，尝试返回上一层")
+        back_device()
+        return "返回", visible_nodes
 
     # 极速模式下按间隔补扫边缘按钮；非极速模式保持原来的完整扫描。
     scan_edges = (not AD_FAST_MODE) or (
@@ -1952,6 +2433,20 @@ def current_focus():
     return v
 
 
+def is_home_screen(screen=None):
+    """首页判定：优先看「免费听N天」按钮，其次看 Android MainActivity。"""
+    if screen is not None:
+        try:
+            nodes = _ocr_region(screen, FREE_LISTEN_ROI)
+        except Exception:
+            nodes = []
+        if any("免费听" in n[0] for n in nodes):
+            return True
+    if PLATFORM == "android":
+        return "MainActivity" in (current_focus() or "")
+    return LAST_FREE_DAYS is not None
+
+
 LIVE_HINTS = ("更多直播", "说点什么", "在线观众", "直播间人数", "点亮", "送礼物", "直播中")
 
 
@@ -1997,15 +2492,32 @@ def _back():
 
 
 def _tap_live_close():
-    """直播间右上角一般有 × / 关闭，先点它"""
+    """直播间右上角一般有 × / 关闭，先点它。
+
+    不同厂商的直播页会把关闭按钮放在 20%–30% 高度，或只保留一个
+    图形 X；文字、图形两条路都尝试一次，避免返回键被直播间吞掉后
+    一直卡住。
+    """
     scr = screenshot()
     if scr is None:
         return False
-    _w, h = screen_size()
-    for n in ocr_nodes(scr):
+    w, h = screen_size()
+    nodes = ocr_nodes(scr)
+    for n in nodes:
         t = n[0].replace(" ", "")
-        if t in ("关闭", "×", "✕", "退出", "退出直播间") and n[2] < h * 0.22:
+        if any(bad in t for bad in ("领取奖励", "领取成功", "秒后", "可领取")):
+            continue
+        if (("关闭" in t or "退出直播间" in t or t in ("×", "✕", "退出"))
+                and n[2] < h * 0.30):
             do_click(n[1], n[2], "直播间关闭", n[0], "ocr", scr)
+            time.sleep(1.0)
+            return True
+    if not _top_capsule_present(nodes):
+        cand = find_visual_x(scr, (0.55, 0.0, 1.0, 0.30),
+                             protect_top_capsule=False)
+        if cand:
+            do_click(int(round(cand[0])), int(round(cand[1])),
+                     "直播间关闭X", "visual-x", "ocr", scr)
             time.sleep(1.0)
             return True
     return False
@@ -2156,7 +2668,7 @@ def escape_live_room():
     """退出直播间，四层兜底：
     ① 返回键 ×3 ② 右上角「关闭 / ×」 ③ 左边缘侧滑 ④ 强杀重启 App。
     实测这个 App 的直播间经常把返回键吞掉，所以不能只按两次就放弃。"""
-    for _ in range(3):
+    for _ in range(4):
         _back()
         if not in_live_room():
             print("  ↩️  已退出直播间，继续监控")

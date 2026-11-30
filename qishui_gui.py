@@ -80,6 +80,7 @@ class State:
         self.vip = {"start_days": 0, "per": 3, "cap": 30, "total": 0, "real_days": -1}
         self.real_ts = 0.0
         self.real_verified = False
+        self.real_cap_since = 0.0
         self.wda_prompt = False
         self.preview_checking = False
         self.preview_checked = False
@@ -346,7 +347,26 @@ def cap_reached():
         real = int(S.vip.get("real_days", -1))
     except Exception:
         return False
-    return bool(S.real_verified) and cap > 0 and real >= 0 and real >= cap
+    if not S.real_verified or cap <= 0 or real < cap:
+        return False
+    # 连续 8 秒都读到同一上限值才停，避免 OCR 偶发把 29 读成 30。
+    return bool(S.real_cap_since) and time.time() - S.real_cap_since >= 8.0
+
+
+def cap_stop_or_claim():
+    """到上限时先确认没有还没点的奖励弹窗，避免第 30 天停在领奖前。"""
+    if not cap_reached():
+        return False
+    try:
+        scr = q.screenshot()
+        if scr is not None:
+            target, _nodes = q.fast_scan_and_click(scr, "ocr", idle=0)
+            if target in q.REWARD_TARGETS:
+                S.log("已到上限，但还有一条奖励没领，先领完再停", "warn")
+                return False
+    except Exception:
+        pass
+    return True
 
 
 def refresh_real_days(force=False):
@@ -359,7 +379,7 @@ def refresh_real_days(force=False):
         n = q.read_free_days(fast=True)
     except Exception:
         n = None
-    verified = "MainActivity" in q.current_focus()
+    verified = q.is_home_screen()
     apply_real_days(n, verified=verified)
 
 
@@ -376,8 +396,15 @@ def apply_real_days(n, verified=False):
         S.real_verified = True
     if n != int(S.vip.get("real_days", -1)):
         S.vip["real_days"] = n
+        S.real_cap_since = 0.0
         save_vip()
         S.log("📱 手机实测免费听：%d 天" % n, "ok")
+    cap = int(S.vip.get("cap", 30) or 30)
+    if n >= cap:
+        if not S.real_cap_since:
+            S.real_cap_since = time.time()
+    else:
+        S.real_cap_since = 0.0
 
 
 # ============================ stdout 劫持 ============================
@@ -426,6 +453,7 @@ def apply_device_info(info):
         "points_w": int(info.get("points_width") or 0),
         "points_h": int(info.get("points_height") or 0),
         "density": int(info.get("density") or 0),
+        "display_profile": info.get("display_profile") or "",
         "android": info.get("android") or "",
         "ios": info.get("ios") or "",
         "build": info.get("build") or "",
@@ -445,6 +473,27 @@ def apply_device_info(info):
 
 def detect_device(force=False):
     return apply_device_info(q.get_device_info(force=force))
+
+
+def device_watch_worker():
+    """Watch USB presence so plugging in after launch is picked up.
+
+    The status endpoint also refreshes periodically, but a hidden/suspended
+    browser tab must not leave the app stuck at “未连接设备” forever.
+    """
+    last_sig = None
+    while True:
+        try:
+            devices = q.list_devices() or []
+            sig = tuple(sorted((str(d.get("serial") or ""), str(d.get("state") or ""))
+                               for d in devices))
+            if sig != last_sig:
+                last_sig = sig
+                if not S.running:
+                    detect_device(force=True)
+        except Exception:
+            pass
+        time.sleep(1.2)
 
 
 # ============================ 画面 ============================
@@ -590,7 +639,7 @@ def days_bootstrap_worker():
         except Exception:
             n = None
         if n is not None:
-            apply_real_days(n, verified=("MainActivity" in q.current_focus()))
+            apply_real_days(n, verified=True)
             return
 
 
@@ -621,6 +670,7 @@ def worker():
     # 读取机型参数（GUI 保存的配置在这里生效）
     q.load_profile()
     S.real_verified = False
+    S.real_cap_since = 0.0
     try:
         if q.PROFILE.get("ocr_width"):
             q.OCR_MAX_WIDTH = int(q.PROFILE["ocr_width"])
@@ -693,7 +743,7 @@ def worker():
     else:
         S.log("启动优化：直接进入广告流程，天数在运行中校验", "dim")
 
-    if cap_reached():
+    if cap_stop_or_claim():
         S.log("🎉 免费听已到上限 %d 天，不用再刷了" % int(S.vip.get("cap", 30)), "ok")
         try:
             q.unmute()
@@ -710,7 +760,7 @@ def worker():
     try:
         while not S.stop_flag.is_set():
             # 任何路径下只要手机实测天数够上限就收工
-            if cap_reached():
+            if cap_stop_or_claim():
                 S.log("🎉 免费听已到上限 %d 天，自动停止挂机" % int(S.vip.get("cap", 30)), "ok")
                 break
 
@@ -732,7 +782,7 @@ def worker():
                 if (int(S.vip.get("real_days", -1)) < 0
                         or int(S.vip.get("real_days", -1)) >= int(S.vip.get("cap", 30)) - 1):
                     refresh_real_days()
-                if cap_reached():
+                if cap_stop_or_claim():
                     S.log("🎉 免费听已到上限 %d 天，自动停止挂机" % int(S.vip.get("cap", 30)), "ok")
                     S.stop_flag.set()
                     break
@@ -766,6 +816,8 @@ def worker():
                         clicked = True
                 except Exception as e:
                     S.log(f"识别/点击异常：{e}", "error")
+                if q.LAST_FREE_DAYS is not None:
+                    apply_real_days(q.LAST_FREE_DAYS, verified=True)
 
             if clicked:
                 idle = 0
@@ -2542,6 +2594,7 @@ function deviceLine(p){
     if(second.length) lines.push(second.join(' · '));
     const third = [];
     if(p.model && p.model !== p.name) third.push(p.model);
+    if(p.display_profile) third.push(p.display_profile);
     if(p.driver) third.push(p.driver);
     if(p.developer_mode === false) third.push('开发者模式未开启');
     if(p.serial) third.push('UDID ' + mask(p.serial));
@@ -2556,6 +2609,7 @@ function deviceLine(p){
     const third = [];
     if(p.model && p.model !== p.name) third.push(p.model);
     if(p.density) third.push('DPI ' + p.density);
+    if(p.display_profile) third.push(p.display_profile);
     if(p.serial) third.push('序列号 ' + mask(p.serial));
     if(third.length) lines.push(third.join(' · '));
   }
@@ -3113,6 +3167,22 @@ class Handler(BaseHTTPRequestHandler):
                 q._auto_serial["ts"] = 0.0     # 顺便重新枚举设备
                 info = q.get_device_info(force=True)
                 apply_device_info(info)
+                # 读取按钮既然已经拿到真机参数，就同步持久化，避免下一次
+                # loadProfile() 用旧存档把刚读到的值覆盖掉。
+                if info.get("connected"):
+                    try:
+                        saved = q.read_profile(platform or q.PLATFORM)
+                        saved["platform"] = platform or q.PLATFORM
+                        saved["name"] = info.get("name") or info.get("model") or saved.get("name") or ""
+                        saved["width"] = int(info.get("width") or saved.get("width") or 0)
+                        saved["height"] = int(info.get("height") or saved.get("height") or 0)
+                        saved["serial"] = info.get("serial") or saved.get("serial") or ""
+                        if saved["platform"] == "ios":
+                            saved["ios_wda"] = info.get("wda") or saved.get("ios_wda") or q.IOS_WDA_URL
+                            saved["ios_bundle"] = info.get("bundle") or saved.get("ios_bundle") or q.IOS_BUNDLE_ID
+                        q.save_profile(saved)
+                    except Exception as exc:
+                        S.log(f"设备参数读取成功，但保存失败：{exc}", "warn")
                 return self._send(200, json.dumps(info, ensure_ascii=False))
             params = parse_qs(urlparse(self.path).query)
             platform = (params.get("platform") or [""])[0]
@@ -3325,6 +3395,7 @@ def main():
     S.log(f"免费听天数：预计 {vip_days()} 天（累计 {S.vip['total']} 条，上限 {S.vip['cap']} 天）", "info")
 
     threading.Thread(target=preview_worker, daemon=True).start()
+    threading.Thread(target=device_watch_worker, daemon=True).start()
     threading.Thread(target=ocr_prewarm_worker, daemon=True).start()
     threading.Thread(target=days_bootstrap_worker, daemon=True).start()
 

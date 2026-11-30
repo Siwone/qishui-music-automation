@@ -20,7 +20,7 @@ SRC = Path(__file__).resolve().parent
 DIST = SRC / "dist" / "汽水音乐自动化"
 PYTHON = DIST / "python" / "python.exe"
 ADB = DIST / "platform-tools" / "adb.exe"
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.4.3"
 ZIP = SRC / "dist" / f"qishui-music-automation-v{APP_VERSION}-portable.zip"
 SUPPORT_SRC = SRC / "private" / "support"
 SUPPORT_DIST = DIST / "support"
@@ -325,7 +325,7 @@ def check_runtime() -> None:
 
 
 def copy_sources() -> None:
-    for name in ("qishui_gui.py", "qishui_auto.py", "ios_core.py",
+    for name in ("qishui_gui.py", "qishui_auto.py", "screen_adapt.py", "ios_core.py",
                  "ios_wda.py", "wda_runner.py", "launcher.py",
                  "requirements.txt", "LICENSE", "CHANGELOG.md",
                  "THIRD_PARTY_NOTICES.md"):
