@@ -1,52 +1,47 @@
 @echo off
-chcp 65001 >nul
 cd /d "%~dp0"
-title 汽水音乐自动看广告
+title Qishui Music Auto - CLI
 
-rem 优先使用本目录内的 platform-tools，免去手动配置 PATH
+rem Prefer the local platform-tools folder so adb always resolves
 if exist "%~dp0platform-tools\adb.exe" set "PATH=%~dp0platform-tools;%PATH%"
 
 echo ========================================
-echo   汽水音乐自动看广告
+echo   Qishui Music Auto - CLI mode
 echo ========================================
 echo.
 
-where python >nul 2>&1
-if errorlevel 1 (
-    where py >nul 2>&1
-    if errorlevel 1 (
-        echo [错误] 未找到 Python，请先安装 Python 3.10+ 并勾选 Add to PATH
-        pause
-        exit /b 1
-    )
-    set "PY=py -3"
-) else (
-    set "PY=python"
-)
-
-where adb >nul 2>&1
-if errorlevel 1 (
-    echo [错误] 未找到 ADB，请安装 platform-tools 并加入 PATH
+rem Only use the bundled runtime: system Python 3.13/3.14 cannot run rapidocr
+set "PY=%~dp0python\python.exe"
+if not exist "%PY%" (
+    echo [ERROR] python runtime not found in this folder.
+    echo         Restore the portable package and re-link its python folder.
+    echo         Or use the GUI launcher bat in this folder (same runtime needed).
     pause
     exit /b 1
 )
 
-echo [检查] ADB 设备...
+if not exist "%~dp0platform-tools\adb.exe" (
+    echo [ERROR] adb not found. Check the platform-tools folder.
+    pause
+    exit /b 1
+)
+
+echo [CHECK] adb devices ...
 adb devices
 echo.
 
-%PY% -c "import cv2, numpy, rapidocr_onnxruntime" >nul 2>&1
+"%PY%" -c "import cv2, numpy, rapidocr_onnxruntime" >nul 2>&1
 if errorlevel 1 (
-    echo [提示] 未安装 OCR 兜底依赖，主通道 uiautomator 仍可正常运行。
-    echo        如需 WebView 广告的兜底识别，执行：pip install -r requirements.txt
+    echo [WARN] OCR dependency missing.
+    echo        Install: pip install -r requirements.txt
     echo.
 )
 
-echo [启动] qishui_auto.py
-echo 停止请按 Ctrl + C
+echo [START] qishui_auto.py
+echo Press Ctrl + C to stop
 echo.
-%PY% qishui_auto.py
+"%PY%" qishui_auto.py
 
 echo.
-echo 脚本已退出。
+echo Script exited.
 pause

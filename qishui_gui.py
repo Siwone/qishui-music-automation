@@ -49,6 +49,7 @@ PORT = int(os.environ.get("QISHUI_PORT") or 8788)
 PREVIEW_WIDTH = 720
 JPEG_QUALITY = 76
 MAX_LOG = 400
+REAL_DAYS_MIN_GAP = 8.0   # 广告间隙校准真实天数的最小间隔（秒）
 VIP_FILE = os.path.join(BASE_DIR, "vip_state.json")
 SUPPORT_DIR = os.path.join(BASE_DIR, "support")
 SUPPORT_MANIFEST = os.path.join(SUPPORT_DIR, "manifest.json")
@@ -63,6 +64,20 @@ _support_cipher_cache = {"v": None, "mtime": 0.0}
 
 
 # ============================ 状态 ============================
+def _new_vip_slot(per=3, cap=30):
+    """一套独立的统计槽：天数、累计条数、实测值和校准戳，两种模式各一份。"""
+    return {
+        "start_days": 0,
+        "per": per,
+        "cap": cap,
+        "total": 0,
+        "real_days": -1,
+        "real_ts": 0.0,
+        "real_verified": False,
+        "real_cap_since": 0.0,
+    }
+
+
 class State:
     def __init__(self):
         self.lock = threading.Lock()
@@ -77,10 +92,10 @@ class State:
         self.frame_ts = 0.0
         self.device = {"connected": False, "model": "", "w": 0, "h": 0, "android": ""}
         self.device_ts = 0.0
-        self.vip = {"start_days": 0, "per": 3, "cap": 30, "total": 0, "real_days": -1}
-        self.real_ts = 0.0
-        self.real_verified = False
-        self.real_cap_since = 0.0
+        # 两种运行模式各存一套统计，互不干扰：free=免费听，lossless=无损音质
+        self.mode = "free"
+        self.vip = _new_vip_slot(per=3, cap=30)
+        self.lossless = _new_vip_slot(per=1, cap=7)
         self.wda_prompt = False
         self.preview_checking = False
         self.preview_checked = False
@@ -104,21 +119,128 @@ WDA.set_log_sink(lambda text, level="info": S.log(text, level))
 atexit.register(WDA.shutdown)
 
 
+def slot_for(mode):
+    """按模式取统计槽，未知模式按免费听处理。"""
+    return S.lossless if mode == "lossless" else S.vip
+
+
+def cur_vip():
+    """当前模式对应的统计槽。"""
+    return slot_for(S.mode)
+
+
+def mode_label(mode=None):
+    return "无损音质" if (mode or S.mode) == "lossless" else "免费听"
+
+
+# 设备指纹：用来判断「换了一台手机」，决定要不要清零统计
+_DEVICE_SIG = {"sig": ""}
+
+
+def _device_sig(dev):
+    """序列号 + 型号 + 分辨率。空设备返回空串，不参与比对。"""
+    if not dev or not dev.get("connected"):
+        return ""
+    ident = str(dev.get("serial") or "").strip()
+    name = str(dev.get("name") or dev.get("model") or "").strip()
+    if not ident and not name:
+        return ""
+    return "|".join((ident, name, str(dev.get("w") or 0), str(dev.get("h") or 0)))
+
+
+def _reload_days_async(delays=(2.0, 4.0, 6.0, 10.0)):
+    """后台按当前模式重读天数，读不到就多试几次；任务重新跑起来就放弃。"""
+    mode = S.mode
+    for delay in delays:
+        time.sleep(delay)
+        if S.running or S.mode != mode:
+            return
+        try:
+            n = q.read_days(mode, fast=True)
+        except Exception:
+            n = None
+        if n is not None:
+            apply_real_days(n, verified=q.is_home_screen())
+            return
+
+
+def reset_stats_for_new_device(dev):
+    """换手机时把上一台的点击量、广告数、天数全部归零（两套统计一起清）。
+
+    只在设备指纹真的变了才动手，避免每次轮询 /api/status 都清空。
+    """
+    sig = _device_sig(dev)
+    if not sig:
+        return False
+    prev = _DEVICE_SIG["sig"]
+    _DEVICE_SIG["sig"] = sig
+    if not prev or prev == sig:
+        return False
+    S.clicks = 0
+    S.rounds = 0
+    for slot in (S.vip, S.lossless):
+        slot["total"] = 0
+        slot["real_days"] = -1
+        slot["real_verified"] = False
+        slot["real_cap_since"] = 0.0
+        slot["real_ts"] = 0.0
+    try:
+        q.LAST_FREE_DAYS = None
+    except Exception:
+        pass
+    save_vip()
+    S.log(f"检测到已更换手机：点击统计与{mode_label()}天数已清零", "warn")
+    if not S.running:
+        threading.Thread(target=_reload_days_async, daemon=True).start()
+    return True
+
+
+_VIP_KEYS = ("start_days", "per", "cap", "total", "real_days")
+
+
 def load_vip():
+    """读两套统计；兼容旧的单套格式（顶层直接放 start_days 那种）。"""
     try:
         with open(VIP_FILE, encoding="utf-8") as f:
             d = json.load(f)
-        for k in ("start_days", "per", "cap", "total", "real_days"):
-            if k in d:
-                S.vip[k] = int(d[k])
     except Exception:
-        pass
+        return
+    if not isinstance(d, dict):
+        return
+    if d.get("mode") in ("free", "lossless"):
+        S.mode = d["mode"]
+    for mode, slot in (("free", S.vip), ("lossless", S.lossless)):
+        src = d.get(mode)
+        if not isinstance(src, dict):
+            continue
+        for k in _VIP_KEYS:
+            if k in src:
+                try:
+                    slot[k] = int(src[k])
+                except (TypeError, ValueError):
+                    pass
+    if "free" not in d and "lossless" not in d:
+        for k in _VIP_KEYS:
+            if k in d:
+                try:
+                    S.vip[k] = int(d[k])
+                except (TypeError, ValueError):
+                    pass
 
 
 def save_vip():
     try:
+        def pack(slot):
+            out = {}
+            for k in _VIP_KEYS:
+                try:
+                    out[k] = int(slot.get(k, 0))
+                except (TypeError, ValueError):
+                    out[k] = 0
+            return out
+        data = {"mode": S.mode, "free": pack(S.vip), "lossless": pack(S.lossless)}
         with open(VIP_FILE, "w", encoding="utf-8") as f:
-            json.dump(S.vip, f, ensure_ascii=False, indent=2)
+            json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
 
@@ -322,68 +444,77 @@ def clear_support_qr(kind):
     return True, ""
 
 
-def vip_days():
+def vip_days(mode=None):
     """优先用手机实测天数，读不到才退回本地估算。"""
-    cap = max(1, int(S.vip["cap"]))
-    real = int(S.vip.get("real_days", -1))
+    slot = slot_for(mode or S.mode)
+    cap = max(1, int(slot["cap"]))
+    real = int(slot.get("real_days", -1))
     if real >= 0:
         return min(cap, real)
-    per = max(1, int(S.vip["per"]))
-    start = max(0, int(S.vip["start_days"]))
-    return min(cap, start + int(S.vip["total"]) // per)
+    per = max(1, int(slot["per"]))
+    start = max(0, int(slot["start_days"]))
+    return min(cap, start + int(slot["total"]) // per)
 
 
-def vip_estimate():
-    per = max(1, int(S.vip["per"]))
-    cap = max(1, int(S.vip["cap"]))
-    start = max(0, int(S.vip["start_days"]))
-    return min(cap, start + int(S.vip["total"]) // per)
+def vip_estimate(mode=None):
+    slot = slot_for(mode or S.mode)
+    per = max(1, int(slot["per"]))
+    cap = max(1, int(slot["cap"]))
+    start = max(0, int(slot["start_days"]))
+    return min(cap, start + int(slot["total"]) // per)
 
 
 def cap_reached():
     """只有本次运行在手机首页实测到的天数才允许触发上限停止。"""
+    slot = cur_vip()
     try:
-        cap = int(S.vip.get("cap", 30))
-        real = int(S.vip.get("real_days", -1))
+        cap = int(slot.get("cap", 30))
+        real = int(slot.get("real_days", -1))
+        verified = bool(slot.get("real_verified"))
+        since = float(slot.get("real_cap_since") or 0.0)
     except Exception:
         return False
-    if not S.real_verified or cap <= 0 or real < cap:
+    if not verified or cap <= 0 or real < cap:
         return False
     # 连续 8 秒都读到同一上限值才停，避免 OCR 偶发把 29 读成 30。
-    return bool(S.real_cap_since) and time.time() - S.real_cap_since >= 8.0
+    return bool(since) and time.time() - since >= 8.0
 
 
 def cap_stop_or_claim():
-    """到上限时先确认没有还没点的奖励弹窗，避免第 30 天停在领奖前。"""
+    """到上限时先确认没有还没点的奖励弹窗，避免卡在领奖前就停。"""
     if not cap_reached():
         return False
+    claim_targets = q.REWARD_TARGETS + q.LOSSLESS_TARGETS
     try:
         scr = q.screenshot()
         if scr is not None:
-            target, _nodes = q.fast_scan_and_click(scr, "ocr", idle=0)
-            if target in q.REWARD_TARGETS:
-                S.log("已到上限，但还有一条奖励没领，先领完再停", "warn")
-                return False
+            # 这里单独扫一整块中央区域，不跟极速模式的窄 ROI 走：
+            # 弹窗位置偏低一点就会漏掉「领取奖励」，白丢最后一条
+            nodes = q._ocr_region(scr, (0.05, 0.20, 0.95, 0.88))
+            for node in nodes:
+                if any(q.text_match(node[0], t) for t in claim_targets):
+                    S.log("已到上限，但还有一条奖励没领，先领完再停", "warn")
+                    return False
     except Exception:
         pass
     return True
 
 
 def refresh_real_days(force=False):
-    """OCR 首页「免费听N天」，把真实天数写进状态。"""
+    """按当前模式 OCR 天数，写进对应的统计槽。"""
+    slot = cur_vip()
     now = time.time()
-    if not force and now - S.real_ts < 12.0:
+    if not force and now - float(slot.get("real_ts") or 0.0) < REAL_DAYS_MIN_GAP:
         return
-    S.real_ts = now
+    slot["real_ts"] = now
     try:
-        n = q.read_free_days(fast=True)
+        n = q.read_days(S.mode, fast=True)
     except Exception:
         n = None
-    verified = q.is_home_screen()
-    apply_real_days(n, verified=verified)
+    apply_real_days(n, verified=q.is_home_screen())
 
 
-def apply_real_days(n, verified=False):
+def apply_real_days(n, verified=False, mode=None):
     if n is None:
         return
     try:
@@ -392,19 +523,20 @@ def apply_real_days(n, verified=False):
         return
     if n < 0:
         return
+    slot = slot_for(mode or S.mode)
     if verified:
-        S.real_verified = True
-    if n != int(S.vip.get("real_days", -1)):
-        S.vip["real_days"] = n
-        S.real_cap_since = 0.0
+        slot["real_verified"] = True
+    if n != int(slot.get("real_days", -1)):
+        slot["real_days"] = n
+        slot["real_cap_since"] = 0.0
         save_vip()
-        S.log("📱 手机实测免费听：%d 天" % n, "ok")
-    cap = int(S.vip.get("cap", 30) or 30)
+        S.log("📱 手机实测%s：%d 天" % (mode_label(mode), n), "ok")
+    cap = int(slot.get("cap", 30) or 30)
     if n >= cap:
-        if not S.real_cap_since:
-            S.real_cap_since = time.time()
+        if not slot.get("real_cap_since"):
+            slot["real_cap_since"] = time.time()
     else:
-        S.real_cap_since = 0.0
+        slot["real_cap_since"] = 0.0
 
 
 # ============================ stdout 劫持 ============================
@@ -468,6 +600,7 @@ def apply_device_info(info):
     S.device_ts = time.time()
     if S.device["connected"]:
         q.set_screen_size(S.device["w"], S.device["h"])
+    reset_stats_for_new_device(S.device)
     return S.device["connected"]
 
 
@@ -629,17 +762,18 @@ def ocr_prewarm_worker():
 
 
 def days_bootstrap_worker():
-    """启动后校准一次首页天数，修正上次退出时留下的旧缓存。"""
+    """启动后按当前模式校准一次天数，修正上次退出时留下的旧缓存。"""
+    mode = S.mode
     for delay in (4.0, 8.0, 15.0, 25.0, 40.0):
         time.sleep(delay)
-        if S.running:
+        if S.running or S.mode != mode:
             return
         try:
-            n = q.read_free_days(fast=True)
+            n = q.read_days(mode, fast=True)
         except Exception:
             n = None
         if n is not None:
-            apply_real_days(n, verified=True)
+            apply_real_days(n, verified=True, mode=mode)
             return
 
 
@@ -649,16 +783,24 @@ _orig_do_click = q.do_click
 
 def _counting_do_click(x, y, target, label, source, screen=None):
     ok = _orig_do_click(x, y, target, label, source, screen)
-    if ok:
-        S.clicks += 1
-        if target == "领取奖励":
-            S.rounds += 1
-            before = vip_days()
-            S.vip["total"] = int(S.vip["total"]) + 1
-            save_vip()
-            after = vip_days()
-            if after != before:
-                S.log(f"看完一条 → 估算 {after} 天（手机实测为准，上限 {S.vip['cap']} 天）", "ok")
+    if not ok:
+        return ok
+    S.clicks += 1
+    # 「开心收下」只是关掉「恭喜获得」确认弹窗，不算又领了一条
+    if target in q.CONFIRM_TARGETS:
+        S.log("已点「%s」，领奖弹窗关闭" % label, "dim")
+    # 两种模式的按钮都叫「领取奖励」，所以归属看当前模式，而不是看点了哪个词
+    elif target in q.REWARD_TARGETS or target in q.LOSSLESS_TARGETS:
+        S.rounds += 1
+        slot = cur_vip()
+        before = vip_days()
+        slot["total"] = int(slot["total"]) + 1
+        save_vip()
+        after = vip_days()
+        S.log("已领取（%s）→ %s累计 %d 条" % (label, mode_label(), int(slot["total"])), "ok")
+        if after != before:
+            S.log("%s估算 %d 天（手机实测为准，上限 %d 天）"
+                  % (mode_label(), after, int(slot["cap"])), "ok")
     return ok
 
 
@@ -669,8 +811,11 @@ q.do_click = _counting_do_click
 def worker():
     # 读取机型参数（GUI 保存的配置在这里生效）
     q.load_profile()
-    S.real_verified = False
-    S.real_cap_since = 0.0
+    # 把当前模式同步给引擎，并重置该模式的「实测可信」标记
+    q.RUN_MODE = S.mode
+    slot_start = cur_vip()
+    slot_start["real_verified"] = False
+    slot_start["real_cap_since"] = 0.0
     try:
         if q.PROFILE.get("ocr_width"):
             q.OCR_MAX_WIDTH = int(q.PROFILE["ocr_width"])
@@ -736,7 +881,7 @@ def worker():
     # 只有缓存显示已到上限时才复核，普通启动不再为了读天数而卡住
     if cap_reached():
         try:
-            n0 = q.read_free_days(fast=False)
+            n0 = q.read_days(S.mode, fast=False)
         except Exception:
             n0 = None
         apply_real_days(n0, verified=("MainActivity" in q.current_focus()))
@@ -744,7 +889,7 @@ def worker():
         S.log("启动优化：直接进入广告流程，天数在运行中校验", "dim")
 
     if cap_stop_or_claim():
-        S.log("🎉 免费听已到上限 %d 天，不用再刷了" % int(S.vip.get("cap", 30)), "ok")
+        S.log("🎉 %s已到上限 %d 天，不用再刷了" % (mode_label(), int(cur_vip().get("cap", 30))), "ok")
         try:
             q.unmute()
         except Exception:
@@ -761,7 +906,7 @@ def worker():
         while not S.stop_flag.is_set():
             # 任何路径下只要手机实测天数够上限就收工
             if cap_stop_or_claim():
-                S.log("🎉 免费听已到上限 %d 天，自动停止挂机" % int(S.vip.get("cap", 30)), "ok")
+                S.log("🎉 %s已到上限 %d 天，自动停止挂机" % (mode_label(), int(cur_vip().get("cap", 30))), "ok")
                 break
 
             # 直播间检测：被拖进直播间后永远等不到目标按钮，必须主动逃出
@@ -779,11 +924,10 @@ def worker():
 
             # 停在首页说明广告流程断了（常见：领完奖励弹「恭喜获得第N天」模态弹窗）
             if "MainActivity" in q.current_focus():
-                if (int(S.vip.get("real_days", -1)) < 0
-                        or int(S.vip.get("real_days", -1)) >= int(S.vip.get("cap", 30)) - 1):
-                    refresh_real_days()
+                # 只要画面在首页就校准一次（内部 8 秒节流），不再依赖旧缓存
+                refresh_real_days()
                 if cap_stop_or_claim():
-                    S.log("🎉 免费听已到上限 %d 天，自动停止挂机" % int(S.vip.get("cap", 30)), "ok")
+                    S.log("🎉 %s已到上限 %d 天，自动停止挂机" % (mode_label(), int(cur_vip().get("cap", 30))), "ok")
                     S.stop_flag.set()
                     break
                 feeder_idle += 1
@@ -798,7 +942,8 @@ def worker():
                     else:
                         S.log("停在首页，接续下一条广告", "warn")
                         q.enter_next_ad()
-                        if q.LAST_FREE_DAYS is not None:
+                        # 这个数是免费听专用的，无损模式绝不能拿来当自己的天数
+                        if q.LAST_FREE_DAYS is not None and S.mode == "free":
                             apply_real_days(q.LAST_FREE_DAYS, verified=True)
                 time.sleep(q.POLL_INTERVAL)
                 continue
@@ -816,12 +961,15 @@ def worker():
                         clicked = True
                 except Exception as e:
                     S.log(f"识别/点击异常：{e}", "error")
-                if q.LAST_FREE_DAYS is not None:
+                # 同上：免费听的数只回填免费听，避免 30 天串进无损触发误停
+                if q.LAST_FREE_DAYS is not None and S.mode == "free":
                     apply_real_days(q.LAST_FREE_DAYS, verified=True)
 
             if clicked:
                 idle = 0
                 time.sleep(q.CLICK_COOLDOWN)
+                # 广告切换的间隙顺手校准真实天数：读不到不会覆盖已有值
+                refresh_real_days()
             else:
                 idle += 1
                 if idle % 12 == 0:
@@ -864,9 +1012,10 @@ def start_run():
     S.wda_prompt = False
     S.clicks = 0
     S.rounds = 0
+    q.RUN_MODE = S.mode
     S.running = True
     S.stop_flag.clear()
-    S.log("开始运行", "ok")
+    S.log("开始运行 · 脚本模式：%s" % mode_label(), "ok")
     threading.Thread(target=worker, daemon=True).start()
     return {"started": True, "running": True}
 
@@ -888,6 +1037,8 @@ def stop_run():
     S.stop_flag.set()
     S.log("正在停止…", "warn")
     threading.Thread(target=_safe_unmute, daemon=True).start()
+    # 停下来之后再校准一次，界面显示的是手机上真实的数
+    threading.Thread(target=_reload_days_async, daemon=True).start()
 
 
 # ============================ 页面 ============================
@@ -985,6 +1136,17 @@ body.dark .note{color:#e0b070;background:rgba(255,180,60,.09);border-color:rgba(
   border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(20,30,70,.28);transition:.2s}
 .tog input:checked + span{background:linear-gradient(150deg,#6b8cff,#8b5cf6)}
 .tog input:checked + span::after{transform:translateX(18px)}
+
+.vip-tabs{display:flex;gap:3px;margin:7px 0 3px;padding:3px;border-radius:10px;
+  background:rgba(120,140,200,.13);border:1px solid rgba(120,140,200,.12)}
+.vip-tab{flex:1 1 0;height:25px;border:0;border-radius:8px;background:transparent;
+  font:inherit;font-size:11px;font-weight:600;color:#5d6580;cursor:pointer;
+  white-space:nowrap;transition:background .15s,color .15s,box-shadow .15s}
+.vip-tab.active{background:#fff;color:#26304d;box-shadow:0 1px 4px rgba(20,30,70,.14)}
+.vip-tab:active{transform:scale(.98)}
+body.dark .vip-tabs{background:rgba(255,255,255,.07);border-color:rgba(255,255,255,.10)}
+body.dark .vip-tab{color:#98a1b8}
+body.dark .vip-tab.active{background:rgba(255,255,255,.16);color:#fff;box-shadow:none}
 
 .viprow{display:flex;align-items:baseline;gap:8px;margin-top:2px}
 .vipdays{font-size:38px;font-weight:800;line-height:1;letter-spacing:-1px;
@@ -1727,38 +1889,38 @@ body.dark .preview-card .preview img{
 body.dark .preview-card .hint{background:rgba(0,0,0,.26);color:#a1a1a6;
   border-color:transparent}
 
-.donate-card{width:100%;display:flex;flex-direction:column;justify-content:space-between;
-  gap:9px;flex:1 1 auto;min-height:132px;padding:13px 14px;
+.donate-card{width:100%;display:flex;flex-direction:column;justify-content:flex-start;
+  gap:6px;flex:0 0 auto;min-height:0;padding:10px 11px;
   text-align:left;color:inherit;font:inherit;overflow:hidden;
   border:1px solid rgba(255,149,0,.20);
   background:
     radial-gradient(90% 70% at 100% 0%, rgba(255,184,77,.15), transparent 68%),
     linear-gradient(135deg,rgba(255,250,241,.76),rgba(255,255,255,.44))}
-.donate-head{display:flex;align-items:center;gap:10px;min-width:0}
-.donate-ico{width:38px;height:38px;flex:0 0 38px;border-radius:12px;display:grid;
+.donate-head{display:flex;align-items:center;gap:8px;min-width:0}
+.donate-ico{width:30px;height:30px;flex:0 0 30px;border-radius:9px;display:grid;
   place-items:center;background:linear-gradient(160deg,#ffb340,#ff9500);
-  box-shadow:0 6px 15px rgba(255,149,0,.25)}
-.donate-ico svg{width:20px;height:20px}
-.donate-heading{display:flex;flex-direction:column;min-width:0;line-height:1.25}
-.donate-heading b{font-size:15px;color:#7a4300;letter-spacing:.1px}
-.donate-heading small{margin-top:3px;font-size:9.5px;color:#9a8061;
+  box-shadow:0 4px 10px rgba(255,149,0,.22)}
+.donate-ico svg{width:16px;height:16px}
+.donate-heading{display:flex;flex-direction:column;min-width:0;line-height:1.2}
+.donate-heading b{font-size:13px;color:#7a4300;letter-spacing:.1px}
+.donate-heading small{margin-top:2px;font-size:8.8px;color:#9a8061;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.donate-info{display:flex;flex-direction:column;gap:6px;padding-top:9px;
+.donate-info{display:flex;flex-direction:column;gap:3px;padding-top:6px;
   border-top:1px solid rgba(255,149,0,.14);min-width:0}
-.donate-note{font-size:10.2px;line-height:1.35;color:#8a795f;font-weight:500;
+.donate-note{font-size:9.4px;line-height:1.3;color:#8a795f;font-weight:500;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.donate-row{display:flex;align-items:baseline;gap:9px;font-size:10.5px;
-  line-height:1.45;min-width:0}
-.donate-row em{flex:0 0 4.7em;font-style:normal;color:#9b8a74}
+.donate-row{display:flex;align-items:baseline;gap:8px;font-size:9.8px;
+  line-height:1.35;min-width:0}
+.donate-row em{flex:0 0 4.2em;font-style:normal;color:#9b8a74}
 .donate-row b{color:#3d2c1b;font-weight:600;white-space:nowrap;
   overflow:hidden;text-overflow:ellipsis}
-.donate-actions{display:flex;gap:6px;margin-top:auto;min-width:0}
+.donate-actions{display:flex;gap:5px;margin-top:2px;min-width:0}
 .donate-action{flex:1 1 0;display:inline-flex;align-items:center;justify-content:center;
-  gap:5px;height:30px;padding:0 7px;border-radius:9px;min-width:0;
-  font:inherit;font-size:10.5px;font-weight:600;letter-spacing:.1px;
+  gap:4px;height:25px;padding:0 6px;border-radius:8px;min-width:0;
+  font:inherit;font-size:9.6px;font-weight:600;letter-spacing:.1px;
   text-decoration:none;white-space:nowrap;cursor:pointer;
   transition:transform .14s,filter .14s,background .14s}
-.donate-action svg{width:13px;height:13px;flex:0 0 13px}
+.donate-action svg{width:11px;height:11px;flex:0 0 11px}
 .donate-action:hover{filter:brightness(1.05)}
 .donate-action:active{transform:scale(.97)}
 .donate-support{color:#6b3a00;border:1px solid transparent;
@@ -1809,12 +1971,12 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
   .vip-card .vipmeta{font-size:9.5px;gap:7px}
   .vip-card .num span{font-size:9.5px}
   .vip-card .num input{height:27px}
-  .donate-card{padding:10px 11px;min-height:112px;gap:7px}
-  .donate-ico{width:34px;height:34px;flex-basis:34px}
-  .donate-heading b{font-size:14px}
-  .donate-info{padding-top:7px;gap:4px}
-  .donate-row{font-size:9.8px}
-  .donate-action{height:27px;font-size:9.5px}
+  .donate-card{padding:9px 10px;min-height:0;gap:5px}
+  .donate-ico{width:28px;height:28px;flex-basis:28px}
+  .donate-heading b{font-size:12.5px}
+  .donate-info{padding-top:5px;gap:3px}
+  .donate-row{font-size:9.4px}
+  .donate-action{height:23px;font-size:9.2px}
 }
 
 @media(max-height:900px) and (min-width:1121px){
@@ -1831,11 +1993,11 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
   .vip-card .vipmeta{font-size:10px;gap:8px}
   .vip-card .nums{margin-top:6px}
   .vip-card .num input{height:29px}
-  .donate-card{min-height:126px;padding:11px 12px;gap:7px}
-  .donate-ico{width:32px;height:32px;flex-basis:32px;border-radius:10px}
-  .donate-heading b{font-size:14.5px}
+  .donate-card{min-height:0;padding:9px 10px;gap:5px}
+  .donate-ico{width:28px;height:28px;flex-basis:28px;border-radius:9px}
+  .donate-heading b{font-size:12.5px}
   .donate-actions{gap:5px}
-  .donate-action{height:28px;font-size:10px}
+  .donate-action{height:23px;font-size:9.2px}
 }
 
 @media(max-height:720px) and (min-width:1121px){
@@ -1852,9 +2014,9 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
   .vip-card .vipdays{font-size:26px}
   .vip-card .vipmeta{font-size:8.8px;gap:6px}
   .vip-card .nums{margin-top:5px}
-  .donate-card{padding:8px 9px;min-height:96px;gap:5px}
-  .donate-ico{width:28px;height:28px;flex-basis:28px;border-radius:8px}
-  .donate-ico svg{width:15px;height:15px}
+  .donate-card{padding:8px 9px;min-height:0;gap:4px}
+  .donate-ico{width:26px;height:26px;flex-basis:26px;border-radius:8px}
+  .donate-ico svg{width:14px;height:14px}
   .donate-heading b{font-size:13px}
   .donate-heading small{font-size:8.5px}
   .donate-info{padding-top:5px;gap:3px}
@@ -1993,8 +2155,14 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
 
     <div class="card glass vip-card">
       <div class="panel-head">
-        <h2>免费听天数</h2>
+        <h2 id="vipTitle">免费听天数</h2>
         <span class="panel-chip soft">停止上限 <b id="vipcap">30</b> 天</span>
+      </div>
+      <div class="vip-tabs" id="vipTabs" role="tablist" aria-label="选择脚本模式">
+        <button class="vip-tab active" data-mode="free" type="button" role="tab"
+          aria-selected="true">① 免费听</button>
+        <button class="vip-tab" data-mode="lossless" type="button" role="tab"
+          aria-selected="false">② 无损音质</button>
       </div>
       <div class="viprow">
         <div class="vipdays" id="vipdays">--</div>
@@ -2234,6 +2402,7 @@ let currentPlatform = 'android';
 let statusBusy = false;
 let lastRunning = null;
 let manualStopPending = false;
+let currentMode = 'free';
 let wdaStatus = {};
 let wdaFetchBusy = false;
 let wdaFetchTs = 0;
@@ -2325,13 +2494,20 @@ async function refresh(){
     document.getElementById('fastad').checked = s.settings.fast_ad;
 
     const v = s.vip;
-    if(wasRunning === true && !s.running){
-      if(manualStopPending){
-        manualStopPending = false;
-      }else if(v.cap > 0 && v.real_days >= v.cap){
-        openSupport('limit');
-      }
+    if(wasRunning === true && !s.running && manualStopPending){
+      manualStopPending = false;
     }
+    const mode = s.mode || 'free';
+    currentMode = mode;
+    document.querySelectorAll('.vip-tab').forEach(b => {
+      const on = b.dataset.mode === mode;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    document.getElementById('vipTitle').textContent = (s.mode_label || '免费听') + '天数';
+    document.getElementById('vipTip').textContent = mode === 'lossless'
+      ? '无损模式只认「领取无损 / 解锁无损」按钮，读不到天数时按条数估算。'
+      : '首次使用先读取手机；上限到了自动停止，不是初始天数。';
     const hasReading = v.real_days >= 0;
     const hasFallback = hasReading || v.total > 0 || v.start_days > 0;
     document.getElementById('vipdays').textContent = hasFallback ? v.days : '--';
@@ -2448,9 +2624,7 @@ document.getElementById('startBtn').onclick = async () => {
       cfgMsg('iOS 17–26 需要先完成 WDA 配置，已打开兼容向导', 'warn');
       openWda();
       startWdaPolling();
-    }else if(d && d.running){
-      openSupport('start');
-    }else{
+    }else if(!(d && d.running)){
       cfgMsg('任务未启动：请先连接并读取手机', 'error');
     }
   }catch(e){
@@ -2462,7 +2636,6 @@ document.getElementById('stopBtn').onclick = async () => {
     manualStopPending = true;
     await j('/api/stop', {method:'POST'});
     await refresh();
-    openSupport('stop');
   }catch(e){
     manualStopPending = false;
     cfgMsg(e.message || '停止失败', 'error');
@@ -2471,6 +2644,26 @@ document.getElementById('stopBtn').onclick = async () => {
 document.getElementById('mute').onchange = e => j('/api/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({mute:e.target.checked})});
 document.getElementById('skip').onchange = e => j('/api/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({skip:e.target.checked})});
 document.getElementById('fastad').onchange = e => j('/api/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({fast_ad:e.target.checked})});
+document.getElementById('vipTabs').addEventListener('click', async e => {
+  const btn = e.target.closest('.vip-tab');
+  if(!btn) return;
+  const mode = btn.dataset.mode;
+  if(!mode || mode === currentMode) return;
+  btn.disabled = true;
+  try{
+    const d = await j('/api/mode', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({mode})});
+    if(d && d.ok){
+      currentMode = d.mode || mode;
+      await refresh();
+    }else{
+      cfgMsg((d && d.error) || '切换脚本失败', 'error');
+    }
+  }catch(err){
+    cfgMsg('切换脚本失败：' + (err.message || '未知错误'), 'error');
+  }finally{
+    btn.disabled = false;
+  }
+});
 const doVolume = action => j('/api/volume', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({action})}).catch(() => {});
 document.getElementById('volDown').onclick = () => doVolume('down');
 document.getElementById('volMute').onclick = () => doVolume('mute');
@@ -3123,10 +3316,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             if not S.running and time.time() - S.device_ts > 2.0:
                 detect_device()
+            slot = cur_vip()
             return self._send(200, json.dumps({
                 "running": S.running,
                 "clicks": S.clicks,
                 "rounds": S.rounds,
+                "mode": S.mode,
+                "mode_label": mode_label(),
                 "device": S.device,
                 "wda_prompt": bool(S.wda_prompt),
                 "wda": WDA.peek() if q.PLATFORM == "ios" else None,
@@ -3137,10 +3333,10 @@ class Handler(BaseHTTPRequestHandler):
                 "preview": {"checking": bool(S.preview_checking),
                             "checked": bool(S.preview_checked),
                             "error": S.preview_error},
-                "vip": {"days": vip_days(), "total": int(S.vip["total"]),
-                        "per": int(S.vip["per"]), "cap": int(S.vip["cap"]),
-                        "start_days": int(S.vip["start_days"]),
-                        "real_days": int(S.vip.get("real_days", -1)),
+                "vip": {"days": vip_days(), "total": int(slot["total"]),
+                        "per": int(slot["per"]), "cap": int(slot["cap"]),
+                        "start_days": int(slot["start_days"]),
+                        "real_days": int(slot.get("real_days", -1)),
                         "estimate": vip_estimate()},
             }, ensure_ascii=False))
 
@@ -3292,6 +3488,34 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             return self._send(200, json.dumps({"ok": True}))
 
+        if path == "/api/mode":
+            mode = str(data.get("mode") or "").strip().lower()
+            if mode not in ("free", "lossless"):
+                return self._send(400, json.dumps({"ok": False, "error": "未知模式"},
+                                                  ensure_ascii=False))
+            if mode != S.mode:
+                S.mode = mode
+                q.RUN_MODE = mode
+                # 换脚本目标等于换任务，点击量与广告数从零开始，免得两套数据串在一起
+                S.clicks = 0
+                S.rounds = 0
+                vip = cur_vip()
+                vip["real_ts"] = 0.0
+                vip["real_verified"] = False
+                save_vip()
+                S.log("已切换脚本：%s（%s）" % (
+                    mode_label(), "领取奖励 / 继续观看" if mode == "free" else "领取无损 / 解锁无损"),
+                    "warn")
+                if S.running:
+                    S.log("任务运行中切换，下一轮立即按新目标识别", "warn")
+                elif not S.device.get("connected"):
+                    pass
+                else:
+                    threading.Thread(target=_reload_days_async, daemon=True).start()
+            return self._send(200, json.dumps({"ok": True, "mode": S.mode,
+                                               "label": mode_label()},
+                                              ensure_ascii=False))
+
         if path == "/api/profile":
             if data.get("select_only"):
                 platform = str(data.get("platform") or "").strip().lower()
@@ -3325,19 +3549,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps({"ok": ok}))
 
         if path == "/api/vip":
+            slot = cur_vip()
             try:
                 if "start_days" in data:
-                    S.vip["start_days"] = max(0, int(data["start_days"]))
+                    slot["start_days"] = max(0, int(data["start_days"]))
                 if "per" in data:
-                    S.vip["per"] = max(1, int(data["per"]))
+                    slot["per"] = max(1, int(data["per"]))
                 if "cap" in data:
-                    S.vip["cap"] = max(1, int(data["cap"]))
+                    slot["cap"] = max(1, int(data["cap"]))
                 if "total" in data:
-                    S.vip["total"] = max(0, int(data["total"]))
+                    slot["total"] = max(0, int(data["total"]))
                 if "real_days" in data:
-                    S.vip["real_days"] = int(data["real_days"])
+                    slot["real_days"] = int(data["real_days"])
                 save_vip()
-                S.log(f"设置：起始 {S.vip['start_days']} 天 / 每 {S.vip['per']} 条 1 天 / 上限 {S.vip['cap']} 天", "dim")
+                S.log("设置（%s）：起始 %d 天 / 每 %d 条 1 天 / 上限 %d 天"
+                      % (mode_label(), int(slot["start_days"]), int(slot["per"]), int(slot["cap"])), "dim")
             except Exception as e:
                 S.log(f"天数设置失败：{e}", "error")
             return self._send(200, json.dumps({"ok": True}))
@@ -3392,7 +3618,7 @@ def main():
             S.log(S.device.get("error") or "未检测到 iPhone：请插 USB、解锁并点「信任此电脑」", "warn")
         else:
             S.log("未检测到设备，请插好 USB 并允许调试", "warn")
-    S.log(f"免费听天数：预计 {vip_days()} 天（累计 {S.vip['total']} 条，上限 {S.vip['cap']} 天）", "info")
+    S.log(f"{mode_label()}天数：预计 {vip_days()} 天（累计 {int(cur_vip()['total'])} 条，上限 {int(cur_vip()['cap'])} 天）", "info")
 
     threading.Thread(target=preview_worker, daemon=True).start()
     threading.Thread(target=device_watch_worker, daemon=True).start()

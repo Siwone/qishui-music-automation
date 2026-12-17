@@ -1,0 +1,36 @@
+﻿驱动说明
+================================================
+
+一、Android
+  adb 已经内置在 platform-tools，不需要单独安装 adb。
+  Windows 10 / 11 通常会在插线后自动安装 ADB 接口驱动。
+
+  如果设备管理器出现黄色感叹号，或者控制台一直读不到设备：
+    · 荣耀 / 华为：安装官方 HiSuite
+    · 小米 / Redmi：安装小米手机助手
+    · OPPO / 一加 / realme：安装对应官方手机助手
+    · vivo / iQOO：安装官方手机助手
+    · Google / Pixel / Nexus：可使用 Android\google_usb 内的 Google USB 驱动
+  安装后重新插线，并在手机上点「允许 USB 调试」。
+
+二、iPhone
+  iOS 27.0 及以上不需要证书、也不需要 WebDriverAgent。
+  iOS 17.0–26.x 在控制台内按「旧版 iPhone 兼容通道」向导安装 WDA。
+  免费 Apple ID 签名通常约 7 天，到期后在同一个向导内续签。
+  如果内置登录入口不稳定，可用 assets\ios\WDA.ipa + Sideloadly 手动签名；
+  图文步骤见 assets\ios\iOS自签安装教程.webp。
+  iOS 16 及以下暂不支持。
+  电脑必须安装 Apple Mobile Device Service，它随 iTunes 或 Apple Devices 安装。
+
+  推荐操作：
+    1. 双击 iPhone\安装iPhone驱动.bat
+    2. 让启动器自动调用 winget 安装 Apple 官方 iTunes
+    3. 安装完成后重新插线，手机点「信任此电脑」
+    4. iPhone 设置 → 隐私与安全性 → 开发者模式 → 打开并重启
+
+  如果自动安装失败，请从 Apple 官网下载 iTunes 或 Apple Devices：
+    https://support.apple.com/downloads/itunes
+
+三、首次使用 iPhone 时
+  Apple 开发者组件需要联网下载，可能等待几分钟。
+  后续启动会复用缓存，速度会快很多。

@@ -36,8 +36,16 @@ except Exception:
     pass
 
 # ================== 配置区 ==================
+# 领奖确认弹窗：「恭喜获得 第N日…」下面那颗「开心收下」。
+# 它算领奖流程的一部分，要点，但不能当成"又领了一条"来计数。
+CONFIRM_TARGETS = ["开心收下", "开心领取", "收下"]
 # 领奖目标（按优先级，先点靠前的）
-REWARD_TARGETS = ["继续互动", "领取奖励", "继续观看"]
+REWARD_TARGETS = ["继续互动", "领取奖励", "继续观看"] + CONFIRM_TARGETS
+# 无损音质的激励广告和免费听一样，中央按钮也叫「领取奖励」；下面这组只是兼容
+# 少数版本里单独写的文案。真正决定「领到的权益算哪一栏」的是 RUN_MODE，不是识别词。
+LOSSLESS_TARGETS = ["领取无损", "解锁无损", "免费领无损", "领取音质"]
+# 运行模式：free = 统计免费听天数，lossless = 统计无损音质条数/天数。
+RUN_MODE = "free"
 # 关闭类目标：先退出会挡住流程的互动弹窗，再关闭广告结束页右上角的「领取成功」胶囊
 CLOSE_TARGETS = ["坚持退出", "退出不看了", "领取成功"]
 # 「xx秒后 / xx s 后进入直播间 [取消]」：文字需同时含倒计时和「进入直播间」，
@@ -87,6 +95,14 @@ TARGET_ROI = {
     "继续互动": {"x": (0.20, 0.80), "y": (0.30, 0.78)},
     "领取奖励": {"x": (0.20, 0.80), "y": (0.30, 0.78)},
     "继续观看": {"x": (0.20, 0.80), "y": (0.30, 0.78)},
+    "领取无损": {"x": (0.10, 0.90), "y": (0.28, 0.80)},
+    "解锁无损": {"x": (0.10, 0.90), "y": (0.28, 0.80)},
+    "免费领无损": {"x": (0.10, 0.90), "y": (0.28, 0.80)},
+    "领取音质": {"x": (0.10, 0.90), "y": (0.28, 0.80)},
+    # 「恭喜获得」弹窗里的确认按钮，位置偏下
+    "开心收下": {"x": (0.10, 0.90), "y": (0.42, 0.92)},
+    "开心领取": {"x": (0.10, 0.90), "y": (0.42, 0.92)},
+    "收下": {"x": (0.10, 0.90), "y": (0.42, 0.92)},
     "领取成功": {"x": (0.55, 1.00), "y": (0.00, 0.20)},
     "坚持退出": {"x": (0.18, 0.82), "y": (0.42, 0.82)},
     "退出不看了": {"x": (0.00, 1.00), "y": (0.80, 1.00)},
@@ -94,12 +110,16 @@ TARGET_ROI = {
     "跳过":     {"x": (0.55, 1.00), "y": (0.00, 0.20)},
     "关闭广告": {"x": (0.55, 1.00), "y": (0.00, 0.20)},
 }
-CENTER_TARGETS = {"继续互动", "领取奖励", "继续观看"}
+CENTER_TARGETS = ({"继续互动", "领取奖励", "继续观看"}
+                  | set(LOSSLESS_TARGETS) | set(CONFIRM_TARGETS))
 # 首页「免费听N天」按钮固定在底部右侧，局部识别比整屏 OCR 快很多
 FREE_LISTEN_ROI = (0.55, 0.73, 0.97, 0.90)
+# 无损的「第N日无损音质+360音效」在中央解锁弹窗/广告弹窗上，位置不固定，
+# 用一大块中间区域一次扫掉，比整屏快，也比右下角那个小框靠谱。
+LOSSLESS_DAYS_ROI = (0.04, 0.06, 0.96, 0.76)
 # 自动流程只识别按钮附近的小区域。iOS 全屏 OCR 约 5-7 秒，小区域通常 0.2-1.5 秒。
 FAST_TOP_ROI = (0.62, 0.02, 1.00, 0.18)
-FAST_REWARD_ROI = (0.10, 0.38, 0.90, 0.66)
+FAST_REWARD_ROI = (0.08, 0.30, 0.92, 0.80)
 FAST_BOTTOM_ROI = (0.00, 0.80, 1.00, 0.99)
 # ===========================================
 
@@ -1412,6 +1432,13 @@ def screenshot():
 
 FREE_DAYS_RE = re.compile(r"免费听\s*(\d{1,3})\s*天")
 REWARD_DAYS_RE = re.compile(r"第\s*(\d{1,3})\s*[日天]")
+# 无损权益的进度写成「第26日无损音质+360音效」，这个日数就是累计天数。
+# 优先认带「无损」的那种（首页解锁卡片），其次认「第N日360音效」（广告弹窗，
+# 通常比真实值少 1，因为显示的是领完能到第几天）。
+LOSSLESS_DAY_STRICT_RE = re.compile(r"第\s*(\d{1,3})\s*[日天][^\d\n]{0,10}无损", re.I)
+LOSSLESS_DAY_LOOSE_RE = re.compile(r"第\s*(\d{1,3})\s*[日天][^\d\n]{0,10}(?:360|音效)", re.I)
+# 旧写法「无损音质 7 天」，部分版本还有
+LOSSLESS_DAYS_RE = re.compile(r"无损(?:音质|畅听|音乐|sq)?\s*(\d{1,3})\s*[天日]", re.I)
 
 
 def sync_days(max_back=3):
@@ -1451,6 +1478,24 @@ def parse_free_days(nodes):
     return _parse_free_days_nodes(nodes)
 
 
+def _parse_lossless_days_nodes(nodes):
+    """按「第N日…无损」→「第N日…360音效」→「无损N天」的顺序取无损累计天数。"""
+    rows = [str(r[0] or "").replace(" ", "").replace("\u3000", "").replace("\n", "")
+            for r in (nodes or [])]
+    for pattern in (LOSSLESS_DAY_STRICT_RE, LOSSLESS_DAY_LOOSE_RE, LOSSLESS_DAYS_RE):
+        for compact in rows:
+            m = pattern.search(compact)
+            if not m:
+                continue
+            try:
+                value = int(m.group(1))
+            except Exception:
+                continue
+            if 0 <= value <= 999:
+                return value
+    return None
+
+
 def parse_reward_days(nodes):
     """从「恭喜获得 · 第N日畅听」弹窗读取当前累计天数。"""
     for row in nodes or []:
@@ -1483,6 +1528,31 @@ def read_free_days(fast=False, screen=None):
         return _parse_free_days_nodes(ocr_nodes(screen))
     except Exception:
         return None
+
+
+def read_lossless_days(fast=False, screen=None):
+    """读「第N日无损音质+360音效」里的累计天数。"""
+    if screen is None:
+        screen = screenshot()
+    if screen is None:
+        return None
+    try:
+        n = _parse_lossless_days_nodes(_ocr_region(screen, LOSSLESS_DAYS_ROI))
+        if n is not None or fast:
+            return n
+        n = _parse_lossless_days_nodes(_ocr_region(screen, FREE_LISTEN_ROI))
+        if n is not None:
+            return n
+        return _parse_lossless_days_nodes(ocr_nodes(screen))
+    except Exception:
+        return None
+
+
+def read_days(mode="free", fast=False, screen=None):
+    """按运行模式读对应权益的天数，两个模式复用同一套截图流程。"""
+    if mode == "lossless":
+        return read_lossless_days(fast=fast, screen=screen)
+    return read_free_days(fast=fast, screen=screen)
 
 
 def ocr_nodes(screen):
@@ -2150,6 +2220,8 @@ def match_and_click(nodes, source, screen=None, targets=None):
                 continue
             if target in REWARD_TARGETS and len(normalize_text(label)) > 10:
                 continue
+            if target in LOSSLESS_TARGETS and len(normalize_text(label)) > 12:
+                continue
             if not in_roi(cx, cy, sw, sh, target, frame):
                 continue
             cands.append(node)
@@ -2200,8 +2272,9 @@ def fast_scan_and_click(screen, source="ocr", idle=0):
     if try_close_premium_popup(screen, visible_nodes, source):
         return "续费会员关闭", visible_nodes
 
-    # 奖励弹窗的「领取奖励」优先级高于广告结束页右上角的「领取成功 ×」。
+    # 奖励弹窗的领取按钮优先级高于广告结束页右上角的「领取成功 ×」。
     # 后者只是一条关闭胶囊，先点它会反复关掉顶部提示，中央弹窗永远不动。
+    # 免费听和无损音质用的是同一个「领取奖励」按钮，模式只决定统计口径，不换识别词。
     hit = match_and_click(reward_nodes, source, screen, targets=REWARD_TARGETS)
     if hit:
         return hit, visible_nodes
@@ -2220,7 +2293,8 @@ def fast_scan_and_click(screen, source="ocr", idle=0):
     if idle >= OVERLAY_SCAN_IDLE and (idle == OVERLAY_SCAN_IDLE or idle % 4 == 0):
         home_nodes = _ocr_region(screen, FREE_LISTEN_ROI)
         days = _parse_free_days_nodes(home_nodes)
-        if days is not None:
+        # 只在免费听模式下认这个数，否则会把免费听的天数串到无损去
+        if days is not None and RUN_MODE == "free":
             LAST_FREE_DAYS = days
         for node in home_nodes:
             if "免费听" in node[0]:
@@ -2246,7 +2320,7 @@ def fast_scan_and_click(screen, source="ocr", idle=0):
 
     free_nodes = _ocr_region(screen, FREE_LISTEN_ROI)
     days = _parse_free_days_nodes(free_nodes)
-    if days is not None:
+    if days is not None and RUN_MODE == "free":
         LAST_FREE_DAYS = days
     for node in free_nodes:
         if "免费听" in node[0]:

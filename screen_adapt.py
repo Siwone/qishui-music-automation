@@ -7,8 +7,10 @@ profile therefore works across resolutions and DPI values.
 """
 
 # Baseline ROIs used on mainstream 19.5:9 / 20:9 phones.
+# reward 的下边界给到 0.80：广告领奖弹窗在部分机型上会压到 0.7 附近，
+# 原来切在 0.66 会把「领取奖励」按钮裁掉一半，导致到上限时误判「没有待领奖励」。
 TOP = (0.62, 0.02, 1.00, 0.18)
-REWARD = (0.10, 0.38, 0.90, 0.66)
+REWARD = (0.08, 0.30, 0.92, 0.80)
 FREE = (0.55, 0.73, 0.97, 0.90)
 BOTTOM = (0.00, 0.80, 1.00, 0.99)
 
